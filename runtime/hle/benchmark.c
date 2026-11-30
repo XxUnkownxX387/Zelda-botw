@@ -236,6 +236,27 @@ typedef struct {
 
 extern GpuMetricsPass gpu_metrics_passes[256];
 
+// Extern declarations for gpu_metrics_write_report
+extern int gpu_metrics_pass_count;
+extern uint64_t gpu_metrics_draw_calls_total;
+extern double gpu_metrics_gbuffer_ms;
+extern double gpu_metrics_shadow_ms;
+extern double gpu_metrics_post_ms;
+extern double gpu_metrics_lighting_ms;
+extern double gpu_metrics_other_ms;
+extern uint64_t gpu_metrics_texture_memory_bc1;
+extern uint64_t gpu_metrics_texture_memory_astc;
+extern uint64_t gpu_metrics_texture_memory_rgba8;
+extern uint64_t gpu_metrics_texture_memory_bc4;
+extern uint64_t gpu_metrics_texture_memory_bc5;
+extern uint64_t gpu_metrics_texture_memory_bc7;
+extern uint64_t gpu_metrics_texture_memory_other;
+extern uint64_t vram_reupload_after_eviction(void);
+extern uint64_t vram_reupload_guest_rewrite(void);
+extern uint64_t plat_now_ns(void);
+extern void nativeWriteGpuReportToFd(int fd);
+extern void android_write_gpu_report(const char *json);
+
 // ------------------------------------------------------------------ the report
 static double median(double *v, int n) {
     for (int i = 1; i < n; i++) {
@@ -533,37 +554,32 @@ static void write_report(const char *status) {
 void gpu_metrics_write_report(void) {
     if (!gpu_metrics_enabled()) return;
 
-    extern int gpu_metrics_pass_count;
-    extern uint64_t gpu_metrics_draw_calls_total;
-    extern double gpu_metrics_gbuffer_ms;
-    extern double gpu_metrics_shadow_ms;
-    extern double gpu_metrics_post_ms;
-    extern double gpu_metrics_lighting_ms;
-    extern double gpu_metrics_other_ms;
-    extern uint64_t gpu_metrics_texture_memory_bc1;
-    extern uint64_t gpu_metrics_texture_memory_astc;
-    extern uint64_t gpu_metrics_texture_memory_rgba8;
-    extern uint64_t gpu_metrics_texture_memory_bc4;
-    extern uint64_t gpu_metrics_texture_memory_bc5;
-    extern uint64_t gpu_metrics_texture_memory_bc7;
-    extern uint64_t gpu_metrics_texture_memory_other;
-    extern uint64_t vram_reupload_after_eviction(void);
-    extern uint64_t vram_reupload_guest_rewrite(void);
-    extern uint32_t vk_api_version(void);
-
-    // Generate JSON
-    char json[16384];
-    char *p = json;
-    char *end = json + sizeof(json) - 1;
-
-    p += snprintf(p, end - p, "{");
-    p += snprintf(p, end - p, "\"timestamp_ns\":%llu,", (unsigned long long)plat_now_ns());
-    p += snprintf(p, end - p, "\"gpu_metrics\":{");
-    p += snprintf(p, end - p, "\"pass_count\":%d,", gpu_metrics_pass_count);
-    p += snprintf(p, end - p, "\"draw_calls_total\":%llu,", (unsigned long long)gpu_metrics_draw_calls_total);
-    p += snprintf(p, end - p, "\"passes\":[");
-    for (int i = 0; i < gpu_metrics_pass_count && i < 256; i++) {
-        p += snprintf(p, end - p, "{\"name\":\"%s\",\"draw_calls\":%llu,\"start_gpu_ticks\":%llu,\"end_gpu_ticks\":%llu,"
+    #include <fcntl.h>
+    #include <unistd.h>
+    
+    // Write JSON directly to a temp file via the native function (avoids buffer overflow)
+    extern void nativeWriteGpuReportToFd(int fd);
+    int fd = open("/data/local/tmp/gpu_report.json", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        nativeWriteGpuReportToFd(fd);
+        close(fd);
+        
+        // Also copy to the picked folder via JNI
+        extern void android_write_gpu_report(const char *json);
+        
+        char json[8192];
+        char *p = json;
+        char *end = json + sizeof(json) - 1;
+        
+        int n = snprintf(p, end - p, "{\"timestamp_ns\":%llu,\"gpu_metrics\":{",
+                         (unsigned long long)plat_now_ns());
+        p += n;
+        n = snprintf(p, end - p, "\"pass_count\":%d,\"draw_calls_total\":%llu,\"passes\":[",
+                     gpu_metrics_pass_count, (unsigned long long)gpu_metrics_draw_calls_total);
+        p += n;
+        for (int i = 0; i < gpu_metrics_pass_count && i < 256; i++) {
+            n = snprintf(p, end - p,
+                "{\"name\":\"%s\",\"draw_calls\":%llu,\"start_gpu_ticks\":%llu,\"end_gpu_ticks\":%llu,"
                 "\"start_gpu_ns\":%llu,\"end_gpu_ns\":%llu,\"start_host_ns\":%llu,\"end_host_ns\":%llu,"
                 "\"duration_ms\":%.3f}",
                 gpu_metrics_passes[i].name,
@@ -575,27 +591,33 @@ void gpu_metrics_write_report(void) {
                 (unsigned long long)gpu_metrics_passes[i].start_host_ns,
                 (unsigned long long)gpu_metrics_passes[i].end_host_ns,
                 gpu_metrics_passes[i].duration_ms);
-        if (i + 1 < gpu_metrics_pass_count && i + 1 < 256) p += snprintf(p, end - p, ",");
+            p += n;
+            if (i + 1 < gpu_metrics_pass_count && i + 1 < 256) p += snprintf(p, end - p, ",");
+        }
+        n = snprintf(p, end - p, "],");
+        p += n;
+        n = snprintf(p, end - p, "\"gpu_time_ms\":{\"gbuffer\":%.3f,\"shadow\":%.3f,\"post\":%.3f,\"lighting\":%.3f,\"other\":%.3f},",
+                     gpu_metrics_gbuffer_ms, gpu_metrics_shadow_ms, gpu_metrics_post_ms, gpu_metrics_lighting_ms, gpu_metrics_other_ms);
+        p += n;
+        n = snprintf(p, end - p, "\"texture_memory\":{\"bc1\":%llu,\"astc\":%llu,\"rgba8\":%llu,\"bc4\":%llu,\"bc5\":%llu,\"bc7\":%llu,\"other\":%llu},",
+                     (unsigned long long)gpu_metrics_texture_memory_bc1,
+                     (unsigned long long)gpu_metrics_texture_memory_astc,
+                     (unsigned long long)gpu_metrics_texture_memory_rgba8,
+                     (unsigned long long)gpu_metrics_texture_memory_bc4,
+                     (unsigned long long)gpu_metrics_texture_memory_bc5,
+                     (unsigned long long)gpu_metrics_texture_memory_bc7,
+                     (unsigned long long)gpu_metrics_texture_memory_other);
+        p += n;
+        n = snprintf(p, end - p, "\"reuploads\":{\"after_eviction\":%llu,\"guest_rewrite\":%llu}}",
+                     (unsigned long long)vram_reupload_after_eviction(),
+                     (unsigned long long)vram_reupload_guest_rewrite());
+        p += n;
+        n = snprintf(p, end - p, "}}");
+        p += n;
+        
+        extern void android_write_gpu_report(const char *json);
+        android_write_gpu_report(json);
     }
-    p += snprintf(p, end - p, "],");
-    p += snprintf(p, end - p, "\"gpu_time_ms\":{\"gbuffer\":%.3f,\"shadow\":%.3f,\"post\":%.3f,\"lighting\":%.3f,\"other\":%.3f},",
-            gpu_metrics_gbuffer_ms, gpu_metrics_shadow_ms, gpu_metrics_post_ms, gpu_metrics_lighting_ms, gpu_metrics_other_ms);
-    p += snprintf(p, end - p, "\"texture_memory\":{\"bc1\":%llu,\"astc\":%llu,\"rgba8\":%llu,\"bc4\":%llu,\"bc5\":%llu,\"bc7\":%llu,\"other\":%llu},",
-            (unsigned long long)gpu_metrics_texture_memory_bc1,
-            (unsigned long long)gpu_metrics_texture_memory_astc,
-            (unsigned long long)gpu_metrics_texture_memory_rgba8,
-            (unsigned long long)gpu_metrics_texture_memory_bc4,
-            (unsigned long long)gpu_metrics_texture_memory_bc5,
-            (unsigned long long)gpu_metrics_texture_memory_bc7,
-            (unsigned long long)gpu_metrics_texture_memory_other);
-    p += snprintf(p, end - p, "\"reuploads\":{\"after_eviction\":%llu,\"guest_rewrite\":%llu}",
-            (unsigned long long)vram_reupload_after_eviction(),
-            (unsigned long long)vram_reupload_guest_rewrite());
-    p += snprintf(p, end - p, "}}");
-
-    // Write to picked folder via JNI
-    extern void android_write_gpu_report(const char *json);
-    android_write_gpu_report(json);
 }
 
 // ------------------------------------------------------------------ the scene file

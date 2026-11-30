@@ -155,6 +155,99 @@ void android_write_gpu_report(const char *json) {
     (*env)->CallStaticIntMethod(env, activity, m, jjson);
 }
 
+// Write GPU metrics report directly to a file descriptor (avoids buffer overflow).
+// Called from Java nativeWriteGpuReportToFd(int fd).
+JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeWriteGpuReportToFd(
+        JNIEnv *env, jclass cls, jint fd) {
+    (void)env; (void)cls;
+    
+    extern int gpu_metrics_pass_count;
+    extern uint64_t gpu_metrics_draw_calls_total;
+    extern double gpu_metrics_gbuffer_ms;
+    extern double gpu_metrics_shadow_ms;
+    extern double gpu_metrics_post_ms;
+    extern double gpu_metrics_lighting_ms;
+    extern double gpu_metrics_other_ms;
+    extern uint64_t gpu_metrics_texture_memory_bc1;
+    extern uint64_t gpu_metrics_texture_memory_astc;
+    extern uint64_t gpu_metrics_texture_memory_rgba8;
+    extern uint64_t gpu_metrics_texture_memory_bc4;
+    extern uint64_t gpu_metrics_texture_memory_bc5;
+    extern uint64_t gpu_metrics_texture_memory_bc7;
+    extern uint64_t gpu_metrics_texture_memory_other;
+    extern uint64_t vram_reupload_after_eviction(void);
+    extern uint64_t vram_reupload_guest_rewrite(void);
+    extern uint64_t plat_now_ns(void);
+    extern struct { 
+        char name[32];
+        uint64_t draw_calls;
+        uint64_t start_gpu_ticks;
+        uint64_t end_gpu_ticks;
+        uint64_t start_gpu_ns;
+        uint64_t end_gpu_ns;
+        uint64_t start_host_ns;
+        uint64_t end_host_ns;
+        double duration_ms;
+    } gpu_metrics_passes[256];
+    
+    char buf[4096];
+    int n;
+    int f = (int)fd;
+    
+    n = snprintf(buf, sizeof buf, "{\"timestamp_ns\":%llu,\"gpu_metrics\":{",
+                 (unsigned long long)plat_now_ns());
+    write(f, buf, n);
+    
+    n = snprintf(buf, sizeof buf, "\"pass_count\":%d,\"draw_calls_total\":%llu,\"passes\":[",
+                 gpu_metrics_pass_count, (unsigned long long)gpu_metrics_draw_calls_total);
+    write(f, buf, n);
+    
+    for (int i = 0; i < gpu_metrics_pass_count && i < 256; i++) {
+        n = snprintf(buf, sizeof buf,
+            "{\"name\":\"%s\",\"draw_calls\":%llu,\"start_gpu_ticks\":%llu,\"end_gpu_ticks\":%llu,"
+            "\"start_gpu_ns\":%llu,\"end_gpu_ns\":%llu,\"start_host_ns\":%llu,\"end_host_ns\":%llu,"
+            "\"duration_ms\":%.3f}",
+            gpu_metrics_passes[i].name,
+            (unsigned long long)gpu_metrics_passes[i].draw_calls,
+            (unsigned long long)gpu_metrics_passes[i].start_gpu_ticks,
+            (unsigned long long)gpu_metrics_passes[i].end_gpu_ticks,
+            (unsigned long long)gpu_metrics_passes[i].start_gpu_ns,
+            (unsigned long long)gpu_metrics_passes[i].end_gpu_ns,
+            (unsigned long long)gpu_metrics_passes[i].start_host_ns,
+            (unsigned long long)gpu_metrics_passes[i].end_host_ns,
+            gpu_metrics_passes[i].duration_ms);
+        write(f, buf, n);
+        if (i + 1 < gpu_metrics_pass_count && i + 1 < 256) {
+            write(f, ",", 1);
+        }
+    }
+    write(f, "],", 2);
+    
+    n = snprintf(buf, sizeof buf,
+        "\"gpu_time_ms\":{\"gbuffer\":%.3f,\"shadow\":%.3f,\"post\":%.3f,\"lighting\":%.3f,\"other\":%.3f},",
+        gpu_metrics_gbuffer_ms, gpu_metrics_shadow_ms, gpu_metrics_post_ms, gpu_metrics_lighting_ms, gpu_metrics_other_ms);
+    write(f, buf, n);
+    
+    n = snprintf(buf, sizeof buf,
+        "\"texture_memory\":{\"bc1\":%llu,\"astc\":%llu,\"rgba8\":%llu,\"bc4\":%llu,\"bc5\":%llu,\"bc7\":%llu,\"other\":%llu},",
+        (unsigned long long)gpu_metrics_texture_memory_bc1,
+        (unsigned long long)gpu_metrics_texture_memory_astc,
+        (unsigned long long)gpu_metrics_texture_memory_rgba8,
+        (unsigned long long)gpu_metrics_texture_memory_bc4,
+        (unsigned long long)gpu_metrics_texture_memory_bc5,
+        (unsigned long long)gpu_metrics_texture_memory_bc7,
+        (unsigned long long)gpu_metrics_texture_memory_other);
+    write(f, buf, n);
+    
+    n = snprintf(buf, sizeof buf,
+        "\"reuploads\":{\"after_eviction\":%llu,\"guest_rewrite\":%llu}}",
+        (unsigned long long)vram_reupload_after_eviction(),
+        (unsigned long long)vram_reupload_guest_rewrite());
+    write(f, buf, n);
+    
+    close(f);
+}
+
 // Periodic GPU metrics report writer (every 60 seconds).
 static pthread_t g_gpu_report_thread;
 static bool g_gpu_report_thread_running = false;

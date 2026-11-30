@@ -77,6 +77,7 @@ private final Runnable report = new Runnable() {
     // Pipeline cache: save on pause
     private static native void nativeSavePipelineCache();
     private static native void nativeWriteGpuReport();
+    private static native void nativeWriteGpuReportToFd(int fd);
     // the start screen (runtime/ui/launcher.mm)
     private static native int nativeGameVersion(byte[] head);
     private static native void nativeImportLooking();  // (the picked folder is being searched: busy, and said so)
@@ -596,6 +597,27 @@ private final Runnable report = new Runnable() {
         } catch (Exception e) {
             Log.w(TAG, "write report.json to picked folder", e);
             return -1;
+        }
+    }
+
+    // Write the GPU metrics report to a temporary file and return its path.
+    // Used by native code to avoid buffer overflow issues with large JSON.
+    public static String writeReportToTempFile() {
+        try {
+            // Generate JSON from the native metrics (called from native via JNI)
+            // We'll call a native function that writes directly to the temp file
+            File tempFile = File.createTempFile("gpu_report_", ".json", self.getCacheDir());
+            tempFile.deleteOnExit();
+            
+            // Call native to write JSON directly to this file
+            int fd = android.os.ParcelFileDescriptor.open(tempFile, android.os.ParcelFileDescriptor.MODE_WRITE_ONLY).detachFd();
+            nativeWriteGpuReportToFd(fd);
+            // Note: nativeWriteGpuReportToFd closes the fd
+            
+            return tempFile.getAbsolutePath();
+        } catch (Exception e) {
+            Log.w(TAG, "write report.json to temp file", e);
+            return null;
         }
     }
 
