@@ -21,6 +21,7 @@
 //   pitch = 0
 #include <errno.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -554,9 +555,6 @@ static void write_report(const char *status) {
 void gpu_metrics_write_report(void) {
     if (!gpu_metrics_enabled()) return;
 
-    #include <fcntl.h>
-    #include <unistd.h>
-    
     // Write JSON directly to a temp file via the native function (avoids buffer overflow)
     extern void nativeWriteGpuReportToFd(int fd);
     int fd = open("/data/local/tmp/gpu_report.json", O_WRONLY | O_CREAT | O_TRUNC, 0644);
