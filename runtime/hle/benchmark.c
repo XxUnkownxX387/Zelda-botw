@@ -556,10 +556,10 @@ void gpu_metrics_write_report(void) {
     if (!gpu_metrics_enabled()) return;
 
     // Write JSON directly to a temp file via the native function (avoids buffer overflow)
-    extern void nativeWriteGpuReportToFd(int fd);
+    extern void gpu_metrics_write_report_to_fd(int fd);
     int fd = open("/data/local/tmp/gpu_report.json", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
-        nativeWriteGpuReportToFd(fd);
+        gpu_metrics_write_report_to_fd(fd);
         close(fd);
         
         // Also copy to the picked folder via JNI

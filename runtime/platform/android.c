@@ -156,11 +156,8 @@ void android_write_gpu_report(const char *json) {
 }
 
 // Write GPU metrics report directly to a file descriptor (avoids buffer overflow).
-// Called from Java nativeWriteGpuReportToFd(int fd).
-JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeWriteGpuReportToFd(
-        JNIEnv *env, jclass cls, jint fd) {
-    (void)env; (void)cls;
-    
+// Called from C code via gpu_metrics_write_report_to_fd().
+void gpu_metrics_write_report_to_fd(int fd) {
     extern int gpu_metrics_pass_count;
     extern uint64_t gpu_metrics_draw_calls_total;
     extern double gpu_metrics_gbuffer_ms;
@@ -192,7 +189,7 @@ JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nati
     
     char buf[4096];
     int n;
-    int f = (int)fd;
+    int f = fd;
     
     n = snprintf(buf, sizeof buf, "{\"timestamp_ns\":%llu,\"gpu_metrics\":{",
                  (unsigned long long)plat_now_ns());
@@ -246,6 +243,14 @@ JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nati
     write(f, buf, n);
     
     close(f);
+}
+
+// JNI wrapper for writing GPU metrics report to file descriptor.
+// Called from Java nativeWriteGpuReportToFd(int fd).
+JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeWriteGpuReportToFd(
+        JNIEnv *env, jclass cls, jint fd) {
+    (void)env; (void)cls;
+    gpu_metrics_write_report_to_fd((int)fd);
 }
 
 // Periodic GPU metrics report writer (every 60 seconds).
