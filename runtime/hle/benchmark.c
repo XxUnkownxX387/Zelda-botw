@@ -555,6 +555,10 @@ static void write_report(const char *status) {
 void gpu_metrics_write_report(void) {
     if (!gpu_metrics_enabled()) return;
 
+    // Lock mutex for thread safety (render thread may be writing data)
+    extern pthread_mutex_t g_gpu_report_mutex;
+    pthread_mutex_lock(&g_gpu_report_mutex);
+
     // Write JSON directly to a temp file via the native function (avoids buffer overflow)
     extern void gpu_metrics_write_report_to_fd(int fd);
     int fd = open("/data/local/tmp/gpu_report.json", O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -616,6 +620,16 @@ void gpu_metrics_write_report(void) {
         extern void android_write_gpu_report(const char *json);
         android_write_gpu_report(json);
     }
+
+    // Unlock mutex and reset data after report is written
+    pthread_mutex_unlock(&g_gpu_report_mutex);
+    gpu_metrics_pass_count = 0;
+    gpu_metrics_draw_calls_total = 0;
+    gpu_metrics_gbuffer_ms = 0;
+    gpu_metrics_shadow_ms = 0;
+    gpu_metrics_post_ms = 0;
+    gpu_metrics_lighting_ms = 0;
+    gpu_metrics_other_ms = 0;
 }
 
 // ------------------------------------------------------------------ the scene file

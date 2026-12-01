@@ -23,6 +23,9 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+
+// Mutex for GPU metrics report thread safety
+pthread_mutex_t g_gpu_report_mutex = PTHREAD_MUTEX_INITIALIZER;
 #include <sys/system_properties.h>
 #include <sys/ucontext.h>
 #include <time.h>
@@ -256,6 +259,7 @@ JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nati
 // Periodic GPU metrics report writer (every 60 seconds).
 static pthread_t g_gpu_report_thread;
 static bool g_gpu_report_thread_running = false;
+// Mutex declared at file top
 
 static void *gpu_report_writer(void *arg) {
     (void)arg;
@@ -264,18 +268,25 @@ static void *gpu_report_writer(void *arg) {
         if (!g_gpu_report_thread_running) break;
         extern bool gpu_metrics_enabled(void);
         if (gpu_metrics_enabled()) {
+            pthread_mutex_lock(&g_gpu_report_mutex);
             extern void gpu_metrics_write_report(void);
             gpu_metrics_write_report();
+            pthread_mutex_unlock(&g_gpu_report_mutex);
         }
     }
     return NULL;
 }
 
 // Start the periodic GPU metrics report writer (called when GPU metrics are enabled).
-// DISABLED: periodic thread caused SIGSEGV at frame 973 (race on gpu_metrics_passes / texture counters).
-// Report is still written on clean shutdown (onPause).
 void android_start_gpu_report_writer(void) {
-    LOG("[gpu-metrics] periodic report writer DISABLED (crash fix)\n");
+    if (g_gpu_report_thread_running) return;
+    g_gpu_report_thread_running = true;
+    if (pthread_create(&g_gpu_report_thread, NULL, gpu_report_writer, NULL) == 0) {
+        pthread_detach(g_gpu_report_thread);
+        LOG("[gpu-metrics] periodic report writer started (every 60s)\n");
+    } else {
+        g_gpu_report_thread_running = false;
+    }
 }
 
 // Stop the periodic GPU metrics report writer (called on shutdown).

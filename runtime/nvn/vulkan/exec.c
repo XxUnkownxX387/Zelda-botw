@@ -1588,8 +1588,7 @@ void gpu_metrics_collect(void *r) {
 
     if (qp == VK_NULL_HANDLE || seq == 0) {
         // No query pool or no submission to wait on
-        gpu_metrics_pass_count = 0;
-        gpu_metrics_draw_calls_total = 0;
+        // Don't reset counters here - keep data for report
         return;
     }
 
@@ -1597,11 +1596,16 @@ void gpu_metrics_collect(void *r) {
     // This ensures vkGetQueryPoolResults won't return VK_NOT_READY
     vk_wait_seq(seq);
 
+    // Lock mutex for thread safety (periodic writer may be reading)
+    extern pthread_mutex_t g_gpu_report_mutex;
+    pthread_mutex_lock(&g_gpu_report_mutex);
+
     // Resolve GPU timestamps (raw ticks)
     uint64_t timestamps[512];  // 256 passes * 2
     VkResult result = vkGetQueryPoolResults(g_vk.dev, qp, 0, gpu_metrics_pass_count * 2,
                                              sizeof timestamps, timestamps, 8, VK_QUERY_RESULT_64_BIT);
     if (result == VK_NOT_READY) {
+        pthread_mutex_unlock(&g_gpu_report_mutex);
         // GPU not done yet - this shouldn't happen after vk_wait_seq, but handle gracefully
         // Don't reset counters, try again next frame
         return;
@@ -1611,6 +1615,7 @@ void gpu_metrics_collect(void *r) {
         gpu_metrics_pass_count = 0;
         gpu_metrics_draw_calls_total = 0;
         vkCmdResetQueryPool(vk_cmd(), qp, 0, 512);
+        pthread_mutex_unlock(&g_gpu_report_mutex);
         return;
     }
 
@@ -1651,10 +1656,24 @@ void gpu_metrics_collect(void *r) {
     gpu_metrics_lighting_ms = lighting_ms;
     gpu_metrics_other_ms = other_ms;
 
-    // Don't reset query pool here - it's reset at the start of the next frame
-    // when that query pool is reused (in gpu_metrics_begin_pass)
-    gpu_metrics_pass_count = 0;
-    gpu_metrics_draw_calls_total = 0;
+    // Don't reset pass_count and draw_calls_total here - keep data for report
+    // Data will be reset after report is written (in gpu_metrics_reset_after_report)
+    // Query pool is reset at the start of the next frame in gpu_metrics_begin_pass
+
+    pthread_mutex_unlock(&g_gpu_report_mutex);
+
+    // Debug logging every 300 frames
+    static int frame_counter = 0;
+    if (++frame_counter % 300 == 0) {
+        extern uint64_t vram_reupload_after_eviction(void);
+        extern uint64_t vram_reupload_guest_rewrite(void);
+        LOG("[gpu-metrics] frame %llu: passes=%d, draw_calls=%llu, reuploads: evict=%llu, guest=%llu\n",
+            (unsigned long long)renderer_present_count(),
+            gpu_metrics_pass_count,
+            (unsigned long long)gpu_metrics_draw_calls_total,
+            (unsigned long long)vram_reupload_after_eviction(),
+            (unsigned long long)vram_reupload_guest_rewrite());
+    }
 }
 
 
