@@ -55,6 +55,11 @@ jobs:
           restore-keys: |
             deps-build-${{ runner.os }}-
 
+      - name: Make shell scripts executable
+        run: |
+          find android tools -name "*.sh" -type f -exec chmod +x {} +
+          chmod +x android/botwrecompandroid/gradlew
+
       - name: Build native dependencies (android/deps/build_deps.sh)
         run: ./android/deps/build_deps.sh
         env:
@@ -116,6 +121,38 @@ jobs:
             exit 1
           fi
           echo "OK: libavcodec.so and gen/python present"
+
+      - name: Download previous APK (from work/build-repro-0.3.4-beta) for comparison
+        uses: actions/download-artifact@v4
+        with:
+          name: botwrecompandroid-debug-full
+          run-id: 45959820424
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: /tmp/prev-apk
+
+      - name: APK verify + print certs (new build)
+        run: |
+          APK=$(ls android/botwrecompandroid/app/build/outputs/apk/debug/*.apk)
+          echo "=== NEW APK: $APK ==="
+          $ANDROID_HOME/build-tools/35.0.0/apksigner verify --print-certs "$APK"
+
+      - name: APK badging dump (new build)
+        run: |
+          APK=$(ls android/botwrecompandroid/app/build/outputs/apk/debug/*.apk)
+          echo "=== NEW APK BADGING: $APK ==="
+          $ANDROID_HOME/build-tools/35.0.0/aapt dump badging "$APK"
+
+      - name: APK verify + print certs (previous build)
+        run: |
+          APK=$(ls /tmp/prev-apk/*.apk | head -1)
+          echo "=== PREVIOUS APK: $APK ==="
+          $ANDROID_HOME/build-tools/35.0.0/apksigner verify --print-certs "$APK"
+
+      - name: APK badging dump (previous build)
+        run: |
+          APK=$(ls /tmp/prev-apk/*.apk | head -1)
+          echo "=== PREVIOUS APK BADGING: $APK ==="
+          $ANDROID_HOME/build-tools/35.0.0/aapt dump badging "$APK"
 
       - name: Upload full debug APK artifact
         uses: actions/upload-artifact@v4
