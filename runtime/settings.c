@@ -1,13 +1,13 @@
 #include "settings.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "hle.h"
 #include "input_bind.h"
-#include "platform.h"
 #ifdef __ANDROID__
 #include <SDL3/SDL.h>
 #include <sys/system_properties.h>
@@ -31,69 +31,63 @@ const char *settings_file(void) {
 
 Settings g_settings = {
     .aspect = ASPECT_UNLOCKED,
+    .center_world_map = false,
     .fullscreen = false,
     .volume = 1.0f,
     .reverb = true,
     .movie_audio = true,
     .motion = true,
+    .pad_gyro_axes_rev = PAD_GYRO_AXES_REV,
+    .shadows = true,
 #ifdef __ANDROID__
     .show_fps = true,  // (the performance overlay, ui/perf_overlay.mm: on until turned off in the menu)
     .touch_controls = true,
     .overlay_pos = {-1, -1},
+    .overlay_scale = 75,
+    .vibration = 100,
+    .overlay_opacity = 100,
+    .overlay_items = OVERLAY_ALL,
     .touch_pos = {{-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1},
                   {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}},
     .touch_scheme = 1,
     .touch_pos2 = {{-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1},
                    {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1},
-                   {-1, -1}, {-1, -1}, {-1, -1}},
+                   {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}},
     .touch_scale = 1.0f,
     .touch_opacity = 1.0f,
     .touch_drag_sens = 1.0f,
+    .touch_cam_direct = true,
+    .touch_cam_sens = 1.0f,
+    .touch_cam_sens_y = 0.75f,
+    .touch_cam_aim = 0.7f,
     .touch_aim_sens = 1.0f,
     .touch_talk = true,
     .touch_minimap_top = true,
+    .lsfg_mult = 2,
+    .lsfg_flow = 75,
     .gpu_heap = -1,
+    .low_ram = -1,
     .inplace_reads = -1,
     .turnip_lrz = -1,
+    .present_fifo = -1,
+    .dyn_render = -1,
+    .depth16 = -1,
     .event_fps_unlock = false,  // (some events count frames: hle/framepace.c in_event)
     .fps_mode = 1,  // (30: the game's own choice dropped the overworld to 20, where the GPU's clocks settled low)
-    .framegen = false,  // (the frame generation: the frames between two real ones are generated, the chosen rate doubled -
-                        // vulkan/framegen.c; off: the frames are the real ones)
-    .thermal_cap = true,  // (30 fps while phone overheats)
-    .shader_parallel = false,  // (experimental: parallel shader-stage compile; auto-enabled for Mali/Immortalis)
-    .shader_threads = 0,       // Shader compiler worker threads: 0 = automatic (clamp(cores-4, 2, 4)), 1..6 = fixed
+    .thermal_cap = true,  // (hle/framepace.c: 60 / 45 fps drop to 30 while the phone is too hot)
     .res_mode = 1,  // (1x: the Switch's 900p scene, the HUD at the screen's resolution - Match display drew the scene at
                     // 2560x1440 on the POCO F7 Ultra: 22 fps)
-    .low_ram = -1,  // (auto: on for devices up to 4 GB)
-    .vibration = 100,  // (% of controller rumble)
-    .vibration_phone = false,  // (phone motor fallback off by default)
-    .prewarm = true,  // (Warm up shaders at start: on by default)
-    .mali_host_import = -1,  // (Mali host import: -1 auto, 0 off, 1 on)
-    .vrs_mali = false,      // (Mali-G720 / Immortalis Gen4: the VK_KHR_fragment_shading_rate 2x2 on the intermediate post passes;
-                            // off by default - the final pass of the chain (present / upscale / SMAA) keeps the full rate)
-    // .afbc_advanced removed: AFBC is driver-managed, no app-level toggle
-    .thermal_perf = 0,      // (0: Auto - the thermal cap; 1: Performance - no app-level drop; 2: Balanced - status only)
-    // .turbo_mali removed: unproven overclock/thermal promises
-    .async_shader_compile = true,  // (Async shader compilation: on by default for Mali-G720). Persisted.
-    // .astc_hw_accel replaced by astc_ldr_hw_accel / astc_hdr_hw_accel
-    .astc_ldr_hw_accel = true,   // (ASTC LDR hardware decompression: on by default for Mali-G720). Persisted.
-    .astc_hdr_hw_accel = true,   // (ASTC HDR hardware decompression: on by default for Mali-G720+). Persisted.
-    .adpf_mode = -1,      // (Android Dynamic Performance Framework: -1 Auto = on for API 33+, off below). Stable disk: -1/0/1.
-    .sustained_perf = false,  // (Sustained Performance Mode: off by default). Persisted.
-    .shader_cache = true,  // (Vulkan pipeline cache: on by default, speeds up subsequent runs). Persisted.
-    .mali_preset = 0,  // (Mali GPU preset: 0 = Custom, 1 = Performance, 2 = Balanced, 3 = Quality). Custom on change.
 #else
     .show_fps = false,
 #endif
 #ifdef __ANDROID__
     .upscaler = UPSCALE_SGSR1,  // (one pass: ~1 ms on the Adreno 830 to 2560x1440, FSR 1's two ~2.7 ms; 40 fps against 38)
     .native_code = false,       // (an experiment: runtime/native.c)
+    .pipe_prewarm = false,      // (an experiment: vulkan/pipeline_prewarm.inc)
+    .core_turns = false,        // (an experiment for #401: kernel.c core0_init)
     .sync_lag = true,           // (a few more fps; the CPU's reads of GPU results a frame old: nvn/objects.c nvnSyncWait)
     .out_lines = OUT_AUTO,      // (POCO F7 Ultra, 3200x1440, 1.8.2's Great Plateau: GPU 22.8 ms a frame at the screen's,
                                 // 18.6 at 1080 lines with a larger scene - the final image's passes over 2.2x the pixels)
-    .max_gpu_mem_mb = -1,       // (-1 = Auto: Mali with low RAM auto-calculates ~35% of total RAM; 0 = no VRAM limit;
-                               // >0 = a fixed VRAM budget in MB)
-    .thermal_dyn_res = false,   // (Auto thermal dynamic resolution: off by default)
 #else
     .upscaler = UPSCALE_SHARP,  // (MetalFX on macOS, AMD FSR 1 on Windows)
 #endif
@@ -223,18 +217,25 @@ const char *settings_language_name(void) {
     return "English";
 }
 
+static pthread_mutex_t g_settings_lock = PTHREAD_MUTEX_INITIALIZER;
 static Settings g_defaults;  // (the defaults above, kept before the file overrides them: settings_reset_defaults)
 static bool g_have_defaults;
 
 void settings_reset_defaults(void) {
-    if (!g_have_defaults) return;
+    pthread_mutex_lock(&g_settings_lock);
+    if (!g_have_defaults) {
+        pthread_mutex_unlock(&g_settings_lock);
+        return;
+    }
     const Settings *d = &g_defaults;
     g_settings.aspect = d->aspect;
+    g_settings.center_world_map = d->center_world_map;
     g_settings.fullscreen = d->fullscreen;
     g_settings.res_mode = d->res_mode;
     g_settings.upscaler = d->upscaler;
     g_settings.out_lines = d->out_lines;
     g_settings.antialias = d->antialias;
+    g_settings.shadows = d->shadows;
     g_settings.volume = d->volume;
     g_settings.reverb = d->reverb;
     g_settings.movie_audio = d->movie_audio;
@@ -242,6 +243,11 @@ void settings_reset_defaults(void) {
     g_settings.motion = d->motion;
     g_settings.motion_source = d->motion_source;
     g_settings.motion_flat = d->motion_flat;
+    g_settings.pad_gyro_axes = d->pad_gyro_axes;
+    g_settings.pad_gyro_axes_rev = d->pad_gyro_axes_rev;
+    g_settings.lsfg = d->lsfg;
+    g_settings.lsfg_mult = d->lsfg_mult;
+    g_settings.lsfg_flow = d->lsfg_flow;
 #ifdef __ANDROID__
     g_settings.touch_controls = d->touch_controls;
     g_settings.overlay_style = d->overlay_style;
@@ -249,32 +255,17 @@ void settings_reset_defaults(void) {
     g_settings.overlay_opacity = d->overlay_opacity;
     g_settings.overlay_items = d->overlay_items;
     g_settings.fps_mode = d->fps_mode;
-    g_settings.framegen = d->framegen;
-    g_settings.thermal_cap = d->thermal_cap;
     g_settings.event_fps_unlock = d->event_fps_unlock;
+    g_settings.thermal_cap = d->thermal_cap;
     g_settings.shader_int32 = d->shader_int32;
     g_settings.sync_lag = d->sync_lag;
-    g_settings.native_code = d->native_code;
-    g_settings.files_in_place = d->files_in_place;
     g_settings.low_ram = d->low_ram;
-    g_settings.vibration = d->vibration;
-    g_settings.vibration_phone = d->vibration_phone;
-    g_settings.prewarm = d->prewarm;
-    g_settings.mali_host_import = d->mali_host_import;
-    g_settings.vrs_mali = d->vrs_mali;
-    // g_settings.afbc_advanced removed
-    g_settings.thermal_perf = d->thermal_perf;
-    // g_settings.turbo_mali removed
-    g_settings.async_shader_compile = d->async_shader_compile;
-    // g_settings.astc_hw_accel replaced
-    g_settings.astc_ldr_hw_accel = d->astc_ldr_hw_accel;
-    g_settings.astc_hdr_hw_accel = d->astc_hdr_hw_accel;
-    g_settings.adpf_mode = d->adpf_mode;
-    g_settings.sustained_perf = d->sustained_perf;
-    g_settings.shader_cache = d->shader_cache;
-    g_settings.thermal_dyn_res = d->thermal_dyn_res;
-    g_settings.mali_preset = d->mali_preset;
+    g_settings.native_code = d->native_code;
+    g_settings.pipe_prewarm = d->pipe_prewarm;
+    g_settings.core_turns = d->core_turns;
+    g_settings.files_in_place = d->files_in_place;
 #endif
+    pthread_mutex_unlock(&g_settings_lock);
 }
 
 void settings_load(void) {
@@ -289,7 +280,7 @@ void settings_load(void) {
 #else
     char line[256];
 #endif
-    bool tip_key = false, aspect_key = false, output_key = false, shader_parallel_in_ini = false;
+    bool tip_key = false, aspect_key = false, output_key = false, pad_gyro_axes_rev_key = false;
     while (fgets(line, sizeof line, f)) {
         char key[64];
 #ifdef __ANDROID__
@@ -300,6 +291,7 @@ void settings_load(void) {
         if (sscanf(line, " %63[^= ] = %127[^\r\n]", key, val) < 1) continue; val[strcspn(val, "\r\n")] = 0;
 #endif
         if (!strcmp(key, "aspect")) g_settings.aspect = !strcmp(val, "original") ? ASPECT_ORIGINAL : ASPECT_UNLOCKED;
+        else if (!strcmp(key, "center_world_map")) g_settings.center_world_map = atoi(val) != 0;
         else if (!strcmp(key, "fullscreen")) g_settings.fullscreen = atoi(val) != 0;
         else if (!strcmp(key, "volume")) g_settings.volume = (float)atof(val);
         else if (!strcmp(key, "reverb")) g_settings.reverb = atoi(val) != 0;
@@ -308,59 +300,52 @@ void settings_load(void) {
         else if (!strcmp(key, "motion")) g_settings.motion = atoi(val) != 0;
         else if (!strcmp(key, "motion_source")) g_settings.motion_source = atoi(val) >= 0 && atoi(val) <= 2 ? atoi(val) : 0;
         else if (!strcmp(key, "motion_flat")) g_settings.motion_flat = atoi(val) != 0;
+        else if (!strcmp(key, "pad_gyro_axes")) g_settings.pad_gyro_axes = atoi(val) >= 0 && atoi(val) <= 3 ? atoi(val) : 0;
+        else if (!strcmp(key, "pad_gyro_axes_rev")) g_settings.pad_gyro_axes_rev = atoi(val), pad_gyro_axes_rev_key = true;
+        else if (!strcmp(key, "frame_generation")) g_settings.lsfg = atoi(val) != 0;
+        else if (!strcmp(key, "frame_generation_mult")) g_settings.lsfg_mult = atoi(val);
+        else if (!strcmp(key, "frame_generation_flow")) g_settings.lsfg_flow = atoi(val);
 #ifdef __ANDROID__
         else if (!strcmp(key, "overlay")) g_settings.overlay_style = !strcmp(val, "compact");
         else if (!strcmp(key, "overlay_pos")) sscanf(val, "%f,%f", &g_settings.overlay_pos[0], &g_settings.overlay_pos[1]);
+        else if (!strcmp(key, "overlay_scale")) g_settings.overlay_scale = atoi(val);
+        else if (!strcmp(key, "overlay_opacity")) g_settings.overlay_opacity = atoi(val);
+        else if (!strcmp(key, "overlay_items")) g_settings.overlay_items = atoi(val);
 #endif
 #ifdef __ANDROID__
         else if (!strcmp(key, "touch_controls")) g_settings.touch_controls = atoi(val) != 0;
         else if (!strcmp(key, "cutscenes_60")) g_settings.event_fps_unlock = atoi(val) != 0;
-        else if (!strcmp(key, "frame_rate")) g_settings.fps_mode = !strcmp(val, "30") ? 1 : !strcmp(val, "60") ? 2 : !strcmp(val, "20") ? 3 : !strcmp(val, "45") ? 4 : 0;
-        else if (!strcmp(key, "framegen")) g_settings.framegen = atoi(val) != 0;
         else if (!strcmp(key, "thermal_cap")) g_settings.thermal_cap = atoi(val) != 0;
-        else if (!strcmp(key, "thermal_perf")) g_settings.thermal_perf = atoi(val) >= 0 && atoi(val) <= 2 ? atoi(val) : 0;
+        else if (!strcmp(key, "frame_rate")) g_settings.fps_mode = !strcmp(val, "30") ? 1 : !strcmp(val, "60") ? 2 : !strcmp(val, "20") ? 3 : !strcmp(val, "45") ? 4 : 0;
         else if (!strcmp(key, "shader_int32")) g_settings.shader_int32 = atoi(val) != 0;
-        else if (!strcmp(key, "shader_parallel")) {
-            g_settings.shader_parallel = atoi(val) != 0;
-            shader_parallel_in_ini = true;
-        }
-        else if (!strcmp(key, "shader_threads")) g_settings.shader_threads = atoi(val);
         else if (!strcmp(key, "sync_lag")) g_settings.sync_lag = atoi(val) != 0;
         else if (!strcmp(key, "native_code")) g_settings.native_code = atoi(val) != 0;
+        else if (!strcmp(key, "pipe_prewarm")) g_settings.pipe_prewarm = atoi(val) != 0;
+        else if (!strcmp(key, "core_turns")) g_settings.core_turns = atoi(val) != 0;
         else if (!strcmp(key, "files_in_place")) g_settings.files_in_place = atoi(val) != 0;
         else if (!strcmp(key, "gpu_heap")) g_settings.gpu_heap = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
+        else if (!strcmp(key, "low_ram")) g_settings.low_ram = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
         else if (!strcmp(key, "inplace_reads")) g_settings.inplace_reads = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
         else if (!strcmp(key, "turnip_lrz")) g_settings.turnip_lrz = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
+        else if (!strcmp(key, "present_fifo")) g_settings.present_fifo = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
+        else if (!strcmp(key, "dyn_render")) g_settings.dyn_render = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
+        else if (!strcmp(key, "depth16"))  // (auto / d16 / d32 / d24: vulkan/textures.c depth16)
+            g_settings.depth16 = !strcmp(val, "d16") ? 0 : !strcmp(val, "d32") ? 1 : !strcmp(val, "d24") ? 2 : -1;
         else if (!strcmp(key, "log_file")) g_settings.log_file = atoi(val) != 0;
         else if (!strcmp(key, "gpu_model")) snprintf(g_settings.gpu_model, sizeof g_settings.gpu_model, "%s", val);
         else if (!strcmp(key, "driver_env")) snprintf(g_settings.driver_env, sizeof g_settings.driver_env, "%s", val);
         else if (!strcmp(key, "heap_file")) g_settings.heap_file = atoi(val) != 0;
-        else if (!strcmp(key, "low_ram")) g_settings.low_ram = !strcmp(val, "auto") ? -1 : atoi(val);
-        else if (!strcmp(key, "vibration")) g_settings.vibration = atoi(val);
-        else if (!strcmp(key, "vibration_phone")) g_settings.vibration_phone = atoi(val) != 0;
-        else if (!strcmp(key, "prewarm")) g_settings.prewarm = atoi(val) != 0;
-        else if (!strcmp(key, "mali_host_import")) g_settings.mali_host_import = atoi(val);
-        else if (!strcmp(key, "vrs_mali")) g_settings.vrs_mali = atoi(val) != 0;
-        else if (!strcmp(key, "afbc_advanced")) { /* ignored: removed */ }
-        else if (!strcmp(key, "turbo_mali")) { /* ignored: removed */ }
-        else if (!strcmp(key, "async_shader_compile")) g_settings.async_shader_compile = atoi(val) != 0;
-        else if (!strcmp(key, "astc_hw_accel")) { /* legacy: map to both LDR/HDR */ g_settings.astc_ldr_hw_accel = g_settings.astc_hdr_hw_accel = atoi(val) != 0; }
-        else if (!strcmp(key, "astc_ldr_hw_accel")) g_settings.astc_ldr_hw_accel = atoi(val) != 0;
-        else if (!strcmp(key, "astc_hdr_hw_accel")) g_settings.astc_hdr_hw_accel = atoi(val) != 0;
-        else if (!strcmp(key, "adpf_mode")) g_settings.adpf_mode = !strcmp(val, "auto") ? -1 : atoi(val);
-        else if (!strcmp(key, "sustained_perf")) g_settings.sustained_perf = atoi(val) != 0;
-        else if (!strcmp(key, "shader_cache")) g_settings.shader_cache = atoi(val) != 0;
-        else if (!strcmp(key, "thermal_dyn_res")) g_settings.thermal_dyn_res = atoi(val) != 0;
-        else if (!strcmp(key, "mali_preset")) g_settings.mali_preset = atoi(val);
-        else if (!strcmp(key, "overlay_scale")) g_settings.overlay_scale = atoi(val);
-        else if (!strcmp(key, "overlay_opacity")) g_settings.overlay_opacity = atoi(val);
-        else if (!strcmp(key, "overlay_items")) g_settings.overlay_items = atoi(val);
-        else if (!strcmp(key, "max_gpu_mem_mb")) g_settings.max_gpu_mem_mb = !strcmp(val, "auto") ? -1 : atoi(val);
         else if (!strcmp(key, "touch_scale")) g_settings.touch_scale = (float)atof(val);
         else if (!strcmp(key, "touch_opacity")) g_settings.touch_opacity = (float)atof(val);
         else if (!strcmp(key, "touch_drag_camera")) g_settings.touch_drag_camera = atoi(val) != 0;
         else if (!strcmp(key, "touch_drag_sens")) g_settings.touch_drag_sens = (float)atof(val);
+        else if (!strcmp(key, "touch_cam_direct")) g_settings.touch_cam_direct = atoi(val) != 0;
+        else if (!strcmp(key, "touch_cam_sens")) g_settings.touch_cam_sens = fminf(fmaxf((float)atof(val), 0.1f), 5);
+        else if (!strcmp(key, "touch_cam_aim")) g_settings.touch_cam_aim = fminf(fmaxf((float)atof(val), 0.1f), 5);
+        else if (!strcmp(key, "touch_cam_sens_y")) g_settings.touch_cam_sens_y = fminf(fmaxf((float)atof(val), 0.1f), 5);
         else if (!strcmp(key, "stick_deadzone")) g_settings.stick_deadzone = fminf(fmaxf((float)atof(val), 0), 0.4f);
+        else if (!strcmp(key, "vibration")) g_settings.vibration = atoi(val) < 0 ? 0 : atoi(val) > 100 ? 100 : atoi(val);
+        else if (!strcmp(key, "vibration_phone")) g_settings.vibration_phone = atoi(val) != 0;
         else if (!strcmp(key, "touch_sticks_hidden")) g_settings.touch_sticks_hidden = atoi(val) != 0;
         else if (!strcmp(key, "touch_half_areas")) g_settings.touch_half_areas = atoi(val) != 0;
         else if (!strcmp(key, "touch_layout")) {  // x,y per control (a share of the screen; negative: default)
@@ -414,6 +399,7 @@ void settings_load(void) {
             g_settings.out_lines = n == 1080 || n == 900 || n == 720 ? n : g_defaults.out_lines;
         }
         else if (!strcmp(key, "antialias")) g_settings.antialias = !strcmp(val, "off") ? AA_OFF : !strcmp(val, "fxaa") ? AA_FXAA : AA_SMAA;
+        else if (!strcmp(key, "shadows")) g_settings.shadows = atoi(val) != 0;
         else if (!strcmp(key, "language")) {  // ("auto" or one of the game's codes; anything else: auto)
             g_settings.language = LANG_AUTO;
             const char *v = !strcmp(val, "zh-CN") ? "zh-Hans" : !strcmp(val, "zh-TW") ? "zh-Hant" : val;  // (saved before #15)
@@ -422,70 +408,26 @@ void settings_load(void) {
         }
         else if (!strcmp(key, "menu_tip_seen")) g_settings.menu_tip_seen = atoi(val) != 0, tip_key = true;
         else if (!strcmp(key, "mods_off")) snprintf(g_settings.mods_off, sizeof g_settings.mods_off, "%s", val);
+        else if (!strcmp(key, "mods_code")) snprintf(g_settings.mods_code, sizeof g_settings.mods_code, "%s", val);
         else if (!strcmp(key, "aspect_asked")) g_settings.aspect_asked = atoi(val) != 0, aspect_key = true;
         else bind_settings_load(key, val);  // bind_pad_* / bind_key_*: runtime/hle/bindings.c
     }
     fclose(f);
+    if (!pad_gyro_axes_rev_key)
+        g_settings.pad_gyro_axes_rev = g_settings.pad_gyro_axes ? 1 : PAD_GYRO_AXES_REV;
     if (!tip_key) g_settings.menu_tip_seen = true;  // (a settings file from before the note: not a first launch)
     if (!aspect_key) g_settings.aspect_asked = true;  // (likewise: the aspect ratio was chosen already)
-    // Auto-enable shader_parallel for Mali/Immortalis if not explicitly set in ini
-    if (!shader_parallel_in_ini) {
-        if (strstr(g_settings.gpu_model, "Mali") || strstr(g_settings.gpu_model, "Immortalis")) {
-            g_settings.shader_parallel = true;
-        }
-    }
-    // Auto-calculate max_gpu_mem_mb for Mali with low RAM (-1 = Auto, 0 = unlimited, >0 = budget)
-    if (g_settings.max_gpu_mem_mb == -1) {
-        bool is_mali = strstr(g_settings.gpu_model, "Mali") || strstr(g_settings.gpu_model, "Immortalis");
-        bool is_mali_g720 = strstr(g_settings.gpu_model, "Mali-G720");
-        if (is_mali) {
-            // Read total RAM from /proc/meminfo
-            FILE *f = fopen("/proc/meminfo", "r");
-            if (f) {
-                char line[256];
-                unsigned long total_kb = 0;
-                while (fgets(line, sizeof line, f)) {
-                    if (strncmp(line, "MemTotal:", 9) == 0) {
-                        sscanf(line + 9, "%lu", &total_kb);
-                        break;
-                    }
-                }
-                fclose(f);
-                if (total_kb > 0) {
-                    unsigned long total_mb = total_kb / 1024;
-                    // Check for Mali-G720 specifically
-                    bool is_mali_g720 = strstr(g_settings.gpu_model, "Mali-G720");
-                    
-                    if (is_mali_g720 && total_mb >= 10500) {
-                        // Mali-G720 on 12GB+ RAM (Xiaomi 15T): VRAM budget = min(35% of MemTotal, 3584 MB)
-                        g_settings.max_gpu_mem_mb = (int)(total_mb * 35 / 100);
-                        if (g_settings.max_gpu_mem_mb > 3584) g_settings.max_gpu_mem_mb = 3584;  // cap at 3584 MB
-                        LOG("[settings] Mali-G720 on 12GB+ RAM: VRAM budget set to %d MB (min(35%% of RAM, 3584 MB))\n",
-                            g_settings.max_gpu_mem_mb);
-                    } else if (total_mb <= 8192) {
-                        // Low RAM: <= 8 GB (8 * 1024 * 1024 KB)
-                        // ~35% of total RAM for VRAM budget
-                        g_settings.max_gpu_mem_mb = (int)(total_mb * 35 / 100);
-                        if (g_settings.max_gpu_mem_mb < 512) g_settings.max_gpu_mem_mb = 512;  // minimum
-                        if (g_settings.max_gpu_mem_mb > 1024) g_settings.max_gpu_mem_mb = 1024;  // maximum
-                        LOG("[settings] Mali low RAM detected (%lu MB): VRAM budget set to %d MB\n",
-                            total_mb, g_settings.max_gpu_mem_mb);
-                    }
-                }
-            }
-        }
-    }
-    LOG("[settings] Final VRAM budget: %d MB\n", g_settings.max_gpu_mem_mb);
     if (g_settings.volume < 0) g_settings.volume = 0;
     if (g_settings.volume > 2) g_settings.volume = 2;
     LOG("[settings] loaded %s\n", SETTINGS_FILE);
 }
 
-void settings_save(void) {
+static void settings_save_locked(void) {
     FILE *f = fopen(SETTINGS_FILE, "w");
     if (!f) { LOG("[settings] cannot write %s\n", SETTINGS_FILE); return; }
     fprintf(f, "# BOTWRecompAndroid settings (edited from the in-game menu: F1, Esc, or Minus+Plus on a controller)\n");
     fprintf(f, "aspect = %s\n", g_settings.aspect == ASPECT_ORIGINAL ? "original" : "unlocked");
+    fprintf(f, "center_world_map = %d\n", g_settings.center_world_map);
     fprintf(f, "fullscreen = %d\n", g_settings.fullscreen);
     fprintf(f, "volume = %.2f\n", g_settings.volume);
     fprintf(f, "reverb = %d\n", g_settings.reverb);
@@ -493,54 +435,49 @@ void settings_save(void) {
     fprintf(f, "show_fps = %d\n", g_settings.show_fps);
     fprintf(f, "motion = %d\nmotion_source = %d\nmotion_flat = %d\n", g_settings.motion, g_settings.motion_source,
             g_settings.motion_flat);
+    fprintf(f, "pad_gyro_axes = %d\n", g_settings.pad_gyro_axes);
+    if (g_settings.pad_gyro_axes_rev >= PAD_GYRO_AXES_REV || g_settings.pad_gyro_axes == 0)
+        fprintf(f, "pad_gyro_axes_rev = %d\n",
+                g_settings.pad_gyro_axes_rev >= PAD_GYRO_AXES_REV ? g_settings.pad_gyro_axes_rev : PAD_GYRO_AXES_REV);
+    fprintf(f, "frame_generation = %d\nframe_generation_mult = %d\nframe_generation_flow = %d\n", g_settings.lsfg,
+            g_settings.lsfg_mult, g_settings.lsfg_flow);
 #ifdef __ANDROID__
     fprintf(f, "overlay = %s\n", g_settings.overlay_style == 1 ? "compact" : "full");
     fprintf(f, "overlay_pos = %.4f,%.4f\n", g_settings.overlay_pos[0], g_settings.overlay_pos[1]);
+    fprintf(f, "overlay_scale = %d\noverlay_opacity = %d\noverlay_items = %d\n", g_settings.overlay_scale,
+            g_settings.overlay_opacity, g_settings.overlay_items);
 #endif
 #ifdef __ANDROID__
     fprintf(f, "touch_controls = %d\n", g_settings.touch_controls);
     fprintf(f, "frame_rate = %s\n", g_settings.fps_mode == 1 ? "30" : g_settings.fps_mode == 2 ? "60" : g_settings.fps_mode == 3 ? "20" :
                g_settings.fps_mode == 4 ? "45" : "auto");
-    fprintf(f, "framegen = %d\n", g_settings.framegen);
-    fprintf(f, "thermal_cap = %d\n", g_settings.thermal_cap);
+    fprintf(f, "thermal_cap = %d\n", g_settings.thermal_cap ? 1 : 0);
     fprintf(f, "cutscenes_60 = %d\n", g_settings.event_fps_unlock);
     fprintf(f, "shader_int32 = %d\nsync_lag = %d\nnative_code = %d\nfiles_in_place = %d\n", g_settings.shader_int32,
             g_settings.sync_lag, g_settings.native_code, g_settings.files_in_place);
-    fprintf(f, "shader_parallel = %d\n", g_settings.shader_parallel);
-    fprintf(f, "shader_threads = %d\n", g_settings.shader_threads);
+    fprintf(f, "pipe_prewarm = %d\n", g_settings.pipe_prewarm ? 1 : 0);
+    fprintf(f, "core_turns = %d\n", g_settings.core_turns ? 1 : 0);
     static const char *const tri[] = {"auto", "0", "1"};  // (-1 / 0 / 1)
 #define TRI(v) tri[(v) < 0 ? 0 : (v) ? 2 : 1]
     fprintf(f, "gpu_heap = %s\ninplace_reads = %s\nturnip_lrz = %s\nlog_file = %d\ngpu_model = %s\n", TRI(g_settings.gpu_heap),
             TRI(g_settings.inplace_reads), TRI(g_settings.turnip_lrz), g_settings.log_file, g_settings.gpu_model);
     fprintf(f, "driver_env = %s\nheap_file = %d\n", g_settings.driver_env, g_settings.heap_file);
     fprintf(f, "low_ram = %s\n", TRI(g_settings.low_ram));
-    fprintf(f, "vibration = %d\n", g_settings.vibration);
-    fprintf(f, "vibration_phone = %d\n", g_settings.vibration_phone);
-    fprintf(f, "prewarm = %d\n", g_settings.prewarm);
-    fprintf(f, "mali_host_import = %d\n", g_settings.mali_host_import);
-    fprintf(f, "vrs_mali = %d\n", g_settings.vrs_mali);
-    // afbc_advanced removed
-    fprintf(f, "thermal_perf = %d\n", g_settings.thermal_perf);
-    // turbo_mali removed
-    fprintf(f, "async_shader_compile = %d\n", g_settings.async_shader_compile);
-    fprintf(f, "astc_ldr_hw_accel = %d\n", g_settings.astc_ldr_hw_accel);
-    fprintf(f, "astc_hdr_hw_accel = %d\n", g_settings.astc_hdr_hw_accel);
-    fprintf(f, "adpf_mode = %s\n", g_settings.adpf_mode == -1 ? "auto" : g_settings.adpf_mode ? "1" : "0");
-    fprintf(f, "sustained_perf = %d\n", g_settings.sustained_perf);
-    fprintf(f, "shader_cache = %d\n", g_settings.shader_cache);
-    fprintf(f, "thermal_dyn_res = %d\n", g_settings.thermal_dyn_res);
-    fprintf(f, "mali_preset = %d\n", g_settings.mali_preset);
-    fprintf(f, "overlay_scale = %d\n", g_settings.overlay_scale);
-    fprintf(f, "overlay_opacity = %d\n", g_settings.overlay_opacity);
-    fprintf(f, "overlay_items = %d\n", g_settings.overlay_items);
-    if (g_settings.max_gpu_mem_mb == -1) fprintf(f, "max_gpu_mem_mb = auto\n");
-    else fprintf(f, "max_gpu_mem_mb = %d\n", g_settings.max_gpu_mem_mb);
+    fprintf(f, "present_fifo = %s\n", TRI(g_settings.present_fifo));
+    fprintf(f, "dyn_render = %s\n", TRI(g_settings.dyn_render));
+    {
+        static const char *const d16[] = {"d16", "d32", "d24"};
+        fprintf(f, "depth16 = %s\n", g_settings.depth16 >= 0 && g_settings.depth16 <= 2 ? d16[g_settings.depth16] : "auto");
+    }
 #undef TRI
     fprintf(f, "touch_drag_camera = %d\ntouch_drag_sens = %.2f\ntouch_sticks_hidden = %d\ntouch_half_areas = %d\n",
             g_settings.touch_drag_camera, g_settings.touch_drag_sens, g_settings.touch_sticks_hidden,
             g_settings.touch_half_areas);
+    fprintf(f, "touch_cam_direct = %d\ntouch_cam_sens = %.2f\ntouch_cam_sens_y = %.2f\ntouch_cam_aim = %.2f\n",
+            g_settings.touch_cam_direct, g_settings.touch_cam_sens, g_settings.touch_cam_sens_y, g_settings.touch_cam_aim);
     fprintf(f, "touch_minimap_top = %d\n", g_settings.touch_minimap_top ? 1 : 0);
     fprintf(f, "stick_deadzone = %.2f\n", g_settings.stick_deadzone);
+    fprintf(f, "vibration = %d\nvibration_phone = %d\n", g_settings.vibration, g_settings.vibration_phone ? 1 : 0);
     fprintf(f, "touch_scale = %.2f\ntouch_opacity = %.2f\ntouch_layout = ", g_settings.touch_scale, g_settings.touch_opacity);
     for (int i = 0; i < TOUCH_NCTL; i++)
         fprintf(f, "%s%.4f,%.4f", i ? "," : "", g_settings.touch_pos[i][0], g_settings.touch_pos[i][1]);
@@ -559,6 +496,7 @@ void settings_save(void) {
     if (g_settings.out_lines > 0) fprintf(f, "output = %d\n", g_settings.out_lines);
     else fprintf(f, "output = %s\n", g_settings.out_lines == OUT_AUTO ? "auto" : "screen");
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : g_settings.antialias == AA_FXAA ? "fxaa" : "off");
+    fprintf(f, "shadows = %d\n", g_settings.shadows ? 1 : 0);
     if (g_settings.res_mode == RES_DYNAMIC) fprintf(f, "resolution = dynamic\n");
     else if (g_settings.res_mode == RES_Q75) fprintf(f, "resolution = 75%%\n");
     else if (g_settings.res_mode == RES_Q25) fprintf(f, "resolution = 25%%\n");
@@ -570,6 +508,40 @@ void settings_save(void) {
     fprintf(f, "aspect_asked = %d\n", g_settings.aspect_asked);
     fprintf(f, "menu_tip_seen = %d\n", g_settings.menu_tip_seen);
     fprintf(f, "mods_off = %s\n", g_settings.mods_off);
+    fprintf(f, "mods_code = %s\n", g_settings.mods_code);
     bind_settings_save(f);
     fclose(f);
 }
+
+void settings_save(void) {
+    pthread_mutex_lock(&g_settings_lock);
+    settings_save_locked();
+    pthread_mutex_unlock(&g_settings_lock);
+}
+
+bool settings_migrate_pad_gyro_axes(int *out_prev) {
+    pthread_mutex_lock(&g_settings_lock);
+    if (g_settings.pad_gyro_axes == 0 || g_settings.pad_gyro_axes_rev >= PAD_GYRO_AXES_REV) {
+        pthread_mutex_unlock(&g_settings_lock);
+        return false;
+    }
+    if (out_prev) *out_prev = g_settings.pad_gyro_axes;
+    g_settings.pad_gyro_axes = 0;
+    g_settings.pad_gyro_axes_rev = PAD_GYRO_AXES_REV;
+    settings_save_locked();
+    pthread_mutex_unlock(&g_settings_lock);
+    return true;
+}
+
+void settings_set_pad_gyro_axes(int val) {
+    pthread_mutex_lock(&g_settings_lock);
+    g_settings.pad_gyro_axes = (val >= 0 && val <= 3) ? val : 0;
+    g_settings.pad_gyro_axes_rev = PAD_GYRO_AXES_REV;
+    settings_save_locked();
+    pthread_mutex_unlock(&g_settings_lock);
+}
+
+#ifdef __ANDROID__
+// Settings > "Switch-style core turns" (kernel.c core0_init reads it when the game's threads first take turns)
+bool settings_core_turns(void) { return g_settings.core_turns; }
+#endif

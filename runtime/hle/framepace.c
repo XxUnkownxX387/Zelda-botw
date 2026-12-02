@@ -36,6 +36,7 @@
 #include "../platform.h"
 #include "../settings.h"
 #include "../framepace.h"
+#include "../touch_cam.h"
 
 #ifdef LARECOMP_NO_FFMPEG
 static volatile int g_movie_playing;  // (no movie.c without FFmpeg: no movies)
@@ -102,11 +103,10 @@ bool framepace_in_event(void) { return g_game_version >= 182 && in_event(); }  /
 // ---- thermal cap (Video > "30 fps when the phone overheats", g_settings.thermal_cap; after totk-android's
 // thermal_step, MIT): at 60 fps a phone heats until Android lowers its clocks, and the frame rate then jumps between 60
 // and ~40; held at 30 it runs steady, cooler and on less power. Android's own reading, once a second (platform/android.c
-// from BOTWRecompAndroidActivity.reportDeviceStats): thermal status SEVERE (3) or worse -> 30 fps; back after 30
-// readings in a row below SEVERE and headroom < 0.9, a gap of over 2 s between readings starting the count again.
-// Unified cadence: single thermal sample drives both cap and dynamic resolution with hysteresis.
-// thermal_perf (Video > Mode performance thermique): 0 Auto (status + headroom), 1 Performance (no app-level drop),
-// 2 Balanced (status only, not headroom forecast). SEVERE status ALWAYS triggers cap regardless of mode.
+// from BOTWRecompAndroidActivity.reportDeviceStats): thermal status SEVERE (3) or worse, or the headroom forecast 10 s
+// ahead at 1.0 or more (throttling ahead) -> 30 fps; back after 30 readings in a row below both (status under SEVERE,
+// headroom under 0.9), a gap of over 2 s between readings starting the count again. Only 60 and 40 / 45 fps modes:
+// the others are 30 or less already, or the game's own choice. LARECOMP_THERMAL_CAP=1 / 0 over the setting.
 static volatile int g_thermal_hot;  // (1: capped now)
 static int thermal_cap_on(void) {
     static int env = -2;
@@ -115,11 +115,12 @@ static int thermal_cap_on(void) {
 }
 void framepace_thermal_sample(int thermal, float headroom) {
     static uint64_t last_ns;
-    static int cool;  // readings in a row below both lines (status < SEVERE, headroom < 0.9)
+    static int cool;  // readings in a row below both lines
     uint64_t now = plat_now_ns();
     bool gap = last_ns && now - last_ns > 2000000000ull;
     last_ns = now;
-    {   // LARECOMP_THERMAL_TEST=<from>,<to> (a test): the readings between those seconds of the run say SEVERE
+    {   // LARECOMP_THERMAL_TEST=<from>,<to> (a test): the readings between those seconds of the run say SEVERE - the POCO
+        // F7 Ultra held 60 fps at 97 C for 12 minutes with HyperOS's status at 0 throughout
         static double from = -2, to;
         static uint64_t t0;
         if (from == -2) {
@@ -131,40 +132,19 @@ void framepace_thermal_sample(int thermal, float headroom) {
         double s = (now - t0) / 1e9;
         if (from >= 0 && s >= from && s < to) thermal = 3;
     }
-    // thermal_perf: 0=Auto (status + headroom), 1=Performance (no cap), 2=Balanced (status only)
-    int perf_mode = g_settings.thermal_perf;
-    
-    // SEVERE (>=3) ALWAYS triggers hot, regardless of perf_mode (safety)
-    bool severe = thermal >= 3;
-    bool hot = false;
-    if (perf_mode == 1) {
-        hot = false;  // Performance: never cap at app level (unless SEVERE)
-    } else if (perf_mode == 2) {
-        hot = severe;  // Balanced: only status SEVERE+, ignore headroom
-    } else {
-        hot = severe || (headroom >= 0.85f);  // Auto: status SEVERE + headroom forecast (hysteresis: 0.85 trigger)
-    }
-    hot = hot || severe;  // SEVERE always wins
-    
-    bool cold;
-    if (perf_mode == 1) {
-        cold = true;  // Performance: always cool immediately
-    } else if (perf_mode == 2) {
-        cold = thermal >= 0 && thermal < 3;  // Balanced: cool when status < SEVERE
-    } else {
-        cold = thermal >= 0 && thermal < 3 && (headroom < 0 || headroom < 0.9f);  // Auto: status < SEVERE + headroom < 0.9
-    }
+    bool hot = thermal >= 3 || headroom >= 1.0f;
+    bool cold = thermal >= 0 && thermal < 3 && (headroom < 0 || headroom < 0.9f);
     if (gap) cool = 0;
     if (hot) {
         cool = 0;
         if (!g_thermal_hot) {
             g_thermal_hot = 1;
-            LOG("[framepace] the phone is too hot (thermal status %d, headroom %.2f, perf_mode %d): 30 fps until it cools%s\n", thermal,
-                headroom, perf_mode, thermal_cap_on() ? "" : " (cap off in the settings: not applied)");
+            LOG("[framepace] the phone is too hot (thermal status %d, headroom %.2f): 30 fps until it cools%s\n", thermal,
+                headroom, thermal_cap_on() ? "" : " (cap off in the settings: not applied)");
         }
     } else if (cold && g_thermal_hot && ++cool >= 30) {
         g_thermal_hot = 0, cool = 0;
-        LOG("[framepace] the phone has cooled (thermal status %d, headroom %.2f, perf_mode %d): the chosen frame rate again\n", thermal, headroom, perf_mode);
+        LOG("[framepace] the phone has cooled (thermal status %d, headroom %.2f): the chosen frame rate again\n", thermal, headroom);
     }
 }
 int fps_mode_now(void) {
@@ -173,10 +153,6 @@ int fps_mode_now(void) {
     return m;
 }
 bool framepace_thermal_capped(void) { return g_thermal_hot && thermal_cap_on() && (g_settings.fps_mode == 2 || g_settings.fps_mode == 4); }
-
-// The frame generation doubled the rate the frames are shown at (Video > Frame generation, vulkan/framegen.c: on, in
-// the world, and the chosen frame rate below 60 - the frames between two real ones are generated).
-static bool g_gen_doubled;
 
 int framepace_target(void) {
     static int forced = -2, movie = -2, menu = -2, event = -2;
@@ -193,41 +169,7 @@ int framepace_target(void) {
     if (menu > 0 && (fps == 0 || fps > menu) && in_menu()) fps = menu;
     int ev = event >= 0 ? event : g_settings.event_fps_unlock ? 0 : 30;
     if (ev > 0 && (fps == 0 || fps > ev) && in_event()) fps = ev;
-    // The frame generation (Video > Frame generation, vulkan/framegen.c, g_settings.framegen): when it is on and the
-    // rate is one of the generated ones (30, 20 - below 60), the frames the player sees are generated between two real
-    // ones - so the rate they are shown at is doubled - but only in the world: not in a menu, a movie, an event or a pause
-    // (there the frames are the real ones, at the rate the game holds itself there).
-    static int logged_gd = -1;
-    g_gen_doubled = g_settings.framegen && framepace_on() && !g_movie_playing && !in_menu() && !in_event() &&
-                     !framepace_on_title() && fps > 0 && fps * 2 <= 60;
-    if (logged_gd < 0) {
-        LOG("[framepace] g_gen_doubled=%d: framegen=%d, pace_on=%d, movie=%d, menu=%d, event=%d, title=%d, fps=%d, fps*2<=%d\n",
-            g_gen_doubled, g_settings.framegen, framepace_on(), g_movie_playing > 0, in_menu(), in_event(), framepace_on_title(), fps, 60);
-        logged_gd = 1;
-    }
-    if (g_gen_doubled) fps *= 2;
     return fps;
-}
-
-// The real frame's period in seconds (the frames between two real ones are generated: the frame generation doubled the
-// rate the frames are shown at, framepace_period_ns - the generated ones fill the frames between - without touching the
-// clock the generated frames are built from: the game still renders one frame per this).
-double framepace_real_period(void) {
-    uint64_t p = framepace_period_ns();
-    return (double)p / 1e9 * (g_gen_doubled ? 2.0 : 1.0);
-}
-
-// The frame generation doubled the rate the frames are shown at (Video > Frame generation, vulkan/framegen.c: on, in
-// the world, and the chosen frame rate below 60 - the frames between two real ones are generated).
-bool framepace_gen_doubled(void) { return g_gen_doubled; }
-
-// An experimental hard frame rate from the environment (LARECOMP_FPS=<n>): n > 0 fixes the pace at n fps - the auto's
-// slow motion can't take it back. (The setting is still what caps the menus / events / movies; this is the hard pace
-// the player asks for, for a phone whose GPU can hold it: 40 fps even in its heavy zones, for instance).
-int framepace_forced(void) {
-    static int f = -2;
-    if (f == -2) f = env_int("LARECOMP_FPS", -1);
-    return f;
 }
 
 // No limit still stops at 300 fps: shorter steps lose precision in the game's float clocks (the time of day, 0..360,
@@ -241,6 +183,32 @@ uint64_t framepace_period_ns(void) {
 
 // The frame loop's vsync wait: the present keeps the pace instead (1: skipped; 0: the game's own wait).
 int rt_frame_wait(void) { return framepace_on(); }
+
+// A stale actor in the game's target manager was ignored (tools/patches.py _stale_actor_helper / _stale_actor_target;
+// SavageWindRecomp's, #415 #596): the game would have crashed on it. Logged the first five times, then each power of two.
+void rt_stale_actor(void) {
+    static uint32_t n;
+    uint32_t k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    if (k <= 5 || (k & (k - 1)) == 0) LOG("[game] a stale actor in the target manager was ignored (%u so far)\n", k);
+}
+
+// An actor the game can still ask for its link (SavageWindRecomp's, MIT, d13afb5): the actor, its link (+ 0x570) and the
+// link's + 0x88 each 8-aligned and inside the game's heap, room for what the game reads of each included. A stale one
+// is logged (rt_stale_actor) and answers 0. tools/patches.py's stale-actor sites (Recompiled) and runtime/native.c's
+// (Native) call it; #401's 0.5.0 link was inside the guest window but in the game's code.
+uint64_t kernel_heap_size(void);
+static int heap_holds(uint64_t a, uint64_t n) {
+    uint64_t top = HEAP_BASE + kernel_heap_size();
+    return !(a & 7) && a >= HEAP_BASE && a + n <= top;
+}
+int rt_actor_link_valid(uint64_t actor) {
+    if (heap_holds(actor, 0x578)) {
+        uint64_t link = *(const uint64_t *)(uintptr_t)(actor + 0x570);
+        if (heap_holds(link, 0x90) && heap_holds(*(const uint64_t *)(uintptr_t)(link + 0x88), 0x770)) return 1;
+    }
+    rt_stale_actor();
+    return 0;
+}
 
 // ------------------------------------------------------------------ presents
 // The controllers (sead::ControllerBase::updateDerivativeParams_, 0x7000d9d8a0) count how long each button has been
@@ -284,7 +252,7 @@ void rt_vfr_update(uint64_t vfr) {
     extern bool g_benchmark;
     extern void benchmark_vfr(void);
     if (g_benchmark) benchmark_vfr();  // (its held time and weather)
-    if (!framepace_on()) return;
+    if (!framepace_on()) { touch_cam_frame(VF(float, vfr, VFR_RATIO)); return; }
     static uint64_t last_t;
     static double real, given;  // seconds of real time and of game time handed out (only their gap matters)
     static double smooth;       // seconds between updates, averaged over about 20
@@ -307,7 +275,7 @@ void rt_vfr_update(uint64_t vfr) {
         last_target = -1;
     } else {
         if (s > 0.25) s = 0.25;  // (a load: not owed)
-        double period = framepace_real_period();
+        double period = framepace_period_ns() / 1e9;
         int target = framepace_target();
         if (target != last_target) smooth = period, last_step = 0;  // (a new pace: start from it)
         last_target = target;
@@ -382,12 +350,22 @@ void rt_vfr_update(uint64_t vfr) {
         if (iv == 2 && tried_at && now - tried_at > 10000000000ull) wait_ns = 4000000000ull, tried_at = 0;
         if (iv == 3 && g_vfr_iv == 3 && fps_mode_now() != 3 && !no_escape && !old_rules && at3_since &&
             now - at3_since > wait_ns && w > 0 && w < 45.0) {
-            LOG("[framepace] 20 fps for %.0f s, work %.1f ms: trying 30 again\n", (now - at3_since) / 1e9, w);
+            char clk[48] = "";
+#ifdef __ANDROID__
+            {   // (the GPU's clock and cap there, when the system lets the app read them: platform/android.c)
+                extern void plat_gpu_clock_mhz(int *now_mhz, int *cap_mhz);
+                int g, cap;
+                plat_gpu_clock_mhz(&g, &cap);
+                if (g > 0) snprintf(clk, sizeof clk, ", GPU %d MHz (cap %d)", g, cap);
+            }
+#endif
+            LOG("[framepace] 20 fps for %.0f s, work %.1f ms%s: trying 30 again\n", (now - at3_since) / 1e9, w, clk);
             iv = 2, slow = 1.0f, tried_at = now, at3_since = 0;
         }
     }
     VF(float, vfr, VFR_RATIO) = ratio;
     VF(float, vfr, VFR_NEW_RATIO) = ratio;
+    touch_cam_frame(ratio);
     VF(uint32_t, vfr, VFR_INTERVAL) = iv;
     VF(uint8_t, vfr, VFR_CHANGED) = last_iv && iv != last_iv;
     last_iv = g_vfr_iv = iv;

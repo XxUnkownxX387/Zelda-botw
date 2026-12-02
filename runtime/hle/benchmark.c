@@ -21,7 +21,6 @@
 //   pitch = 0
 #include <errno.h>
 #include <dirent.h>
-#include <fcntl.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +28,7 @@
 #include <sys/system_properties.h>
 #include <unistd.h>
 
+#include "../benchmark_perf.h"
 #include "../hle.h"
 #include "../framepace.h"
 #include "../rt.h"
@@ -75,6 +75,7 @@
 #define SETTLE_S 3             // after the load, before the stick: the camera finishes its own move
 #define ARRIVE_TOLERANCE 1.0   // units in X and Z (the probe's error: 0.02)
 #define MOVE_TOLERANCE 3.0     // in the window: Link stands still
+#define Y_TOLERANCE 2.0        // units: Link at the scene's height (on the ground: not fallen, swimming or on a roof)
 #define CAM_TOLERANCE 0.5      // degrees, the stick stops there
 #define CAM_DRIFT 2.0          // degrees, the window's end against the target
 #define TIME_DRIFT 0.01        // of the held time, at the window's end
@@ -90,123 +91,23 @@ typedef struct {
     bool ok;
     char step[24], why[120];
     double load_s, camera_s, warmup_s, fps, low1, low01, hz_start, hz_end, cam_err, moved;
+    double y_settle, y_start, y_end;  // Link's height after the settle, at the window's start and end
     Pct frame, gpu, cpu, game, render;
+    BenchStats trace;
+    double cooling_s;
+    int thermal_before, thermal_after;
     int frames, over50;
     uint64_t skipped, compiles, skipped_building;
     Power start, end;
-    
-    // Extended metrics (coded as null with reason if unavailable)
-    // Cold/warm cache separation
-    char cache_state[16];     // "cold", "warm", or "unknown"
-    int spirv_files_before;
-    int spirv_files_after;
-    long pipeline_cache_bytes_before;
-    long pipeline_cache_bytes_after;
-    
-    // Frame timing breakdown (present, render, GPU, game)
-    Pct present;              // present thread time
-    double present_hz;        // display Hz during window
-    
-    // Compiles and copies
-    uint64_t upload_bytes;    // texture upload bytes
-    uint64_t feedback_copies;
-    uint64_t feedback_reads;
-    uint64_t inplace_breaks;
-    uint64_t pipe_binds;
-    uint64_t set_binds;
-    uint64_t cb_bytes[2];
-    uint64_t cb_copied;
-    uint64_t cbwin;
-    
-    // Loads/stores (GPU counters if available)
-    uint64_t loads;
-    uint64_t stores;
-    char loads_reason[128];   // if null: why unavailable
-    char stores_reason[128];
-    
-    // Copies (Vulkan submissions, image copies, buffer copies)
-    uint64_t submissions;
-    uint64_t image_copies;
-    uint64_t buffer_copies;
-    
-    // PSS (Process Set Size) from Android
-    int pss_mb_start;
-    int pss_mb_end;
-    char pss_reason[128];
-    
-    // Temperatures
-    float battery_temp_start, battery_temp_end;
-    float soc_temp_start, soc_temp_end;
-    
-    // Memory pressure
-    int memory_pressure_level;  // Android level (0-99)
-    bool memory_pressure_low;   // low memory flag
-    char mem_pressure_reason[128];
-    
-    // Build/GPU info
-    char gpu_name[128];
-    char driver_name[128];
-    char driver_version[64];
-    int api_version;
-    bool fragment_shading_rate;
-    bool astc_hdr;
-    bool maintenance5;
-    bool sync2;
-    bool dynamic_rendering;
-    bool external_memory_host;
-    bool map_memory_placed;
-    bool external_memory_fd;
-    bool external_memory_dmabuf;
-    bool feedback_loop_layout;
-    int mali_driver_major;
-    int mali_driver_minor;
-    int mem_strategy;           // VKM_STRATEGY_*
-    
-    // GPU metrics (LARECOMP_GPU_METRICS=1)
-    bool gpu_metrics;
-    char gpu_metrics_reason[128];
-    int pass_count;
-    uint64_t draw_calls_total;
-    struct { 
-        char name[32]; 
-        uint64_t draw_calls; 
-        uint64_t start_gpu_ticks; 
-        uint64_t end_gpu_ticks; 
-        uint64_t start_gpu_ns; 
-        uint64_t end_gpu_ns; 
-        uint64_t start_host_ns; 
-        uint64_t end_host_ns; 
-        double duration_ms; 
-    } passes[32];
-    // Per-frame GPU time by pass type (ms)
-    double gpu_gbuffer_ms;
-    double gpu_shadow_ms;
-    double gpu_post_ms;
-    double gpu_lighting_ms;
-    double gpu_other_ms;
-    uint64_t texture_memory_bc1;
-    uint64_t texture_memory_astc;
-    uint64_t texture_memory_rgba8;
-    uint64_t texture_memory_bc4;
-    uint64_t texture_memory_bc5;
-    uint64_t texture_memory_bc7;
-    uint64_t texture_memory_other;
-    uint64_t reupload_after_eviction;
-    uint64_t reupload_guest_rewrite;
-    char shader_core_reason[128];
-    
-    // Target vs actual resolution/FPS
-    int target_fps;
-    int actual_fps_mode;        // fps_mode_now()
-    int target_res_mode;
-    int actual_res_mode;
-    int out_lines;
-    int upscaler;
-    int antialias;
 } Result;
 
 static Scene scenes[MAX_SCENES];
 static int nscenes, repeats = 1, warmup_s = 20, calm_s = 20, warmup_max_s = 180, window_s = 45;
+static int thermal_max = -1, thermal_wait_s = 300;
+static double cooling_s;
+static uint64_t cool_poll;
+static int thermal_before = -1, thermal_after = -1;
+static bool previous_long;
 static char out_dir[1024], source[1024];
 static Result results[MAX_SCENES * MAX_REPEATS];
 static int nresults;
@@ -217,46 +118,6 @@ static float (*win)[5];  // period, busy, game, render, GPU: ms a frame (-1: not
 static int win_cap;
 static volatile int win_n;
 static volatile bool win_on;
-
-// Forward declaration
-void gpu_metrics_write_report(void);
-extern bool gpu_metrics_enabled(void);
-
-// GPU metrics pass structure (must match exec.c)
-typedef struct {
-    char name[32];
-    uint64_t draw_calls;
-    uint64_t start_gpu_ticks;
-    uint64_t end_gpu_ticks;
-    uint64_t start_gpu_ns;
-    uint64_t end_gpu_ns;
-    uint64_t start_host_ns;
-    uint64_t end_host_ns;
-    double duration_ms;
-} GpuMetricsPass;
-
-extern GpuMetricsPass gpu_metrics_passes[256];
-
-// Extern declarations for gpu_metrics_write_report
-extern int gpu_metrics_pass_count;
-extern uint64_t gpu_metrics_draw_calls_total;
-extern double gpu_metrics_gbuffer_ms;
-extern double gpu_metrics_shadow_ms;
-extern double gpu_metrics_post_ms;
-extern double gpu_metrics_lighting_ms;
-extern double gpu_metrics_other_ms;
-extern uint64_t gpu_metrics_texture_memory_bc1;
-extern uint64_t gpu_metrics_texture_memory_astc;
-extern uint64_t gpu_metrics_texture_memory_rgba8;
-extern uint64_t gpu_metrics_texture_memory_bc4;
-extern uint64_t gpu_metrics_texture_memory_bc5;
-extern uint64_t gpu_metrics_texture_memory_bc7;
-extern uint64_t gpu_metrics_texture_memory_other;
-extern uint64_t vram_reupload_after_eviction(void);
-extern uint64_t vram_reupload_guest_rewrite(void);
-extern uint64_t plat_now_ns(void);
-extern void nativeWriteGpuReportToFd(int fd);
-extern void android_write_gpu_report(const char *json);
 
 // ------------------------------------------------------------------ the report
 static double median(double *v, int n) {
@@ -293,54 +154,6 @@ static void json_pct(FILE *f, const char *key, const Pct *p) {
     fprintf(f, "\"%s\":{\"p50\":%.3f,\"p95\":%.3f,\"p99\":%.3f},", key, p->p50, p->p95, p->p99);
 }
 
-// Optional field: writes "key":value if available, or "key":null,"key_reason":"..." if not
-static void json_opt_double(FILE *f, const char *key, double val, const char *reason, const char *end) {
-    if (reason && *reason) {
-        fprintf(f, "\"%s\":null,\"%s_reason\":\"%s\"%s", key, key, reason, end);
-    } else {
-        fprintf(f, "\"%s\":%.3f%s", key, val, end);
-    }
-}
-
-static void json_opt_int(FILE *f, const char *key, int val, const char *reason, const char *end) {
-    if (reason && *reason) {
-        fprintf(f, "\"%s\":null,\"%s_reason\":\"%s\"%s", key, key, reason, end);
-    } else {
-        fprintf(f, "\"%s\":%d%s", key, val, end);
-    }
-}
-
-static void json_opt_uint64(FILE *f, const char *key, uint64_t val, const char *reason, const char *end) {
-    if (reason && *reason) {
-        fprintf(f, "\"%s\":null,\"%s_reason\":\"%s\"%s", key, key, reason, end);
-    } else {
-        fprintf(f, "\"%s\":%llu%s", key, (unsigned long long)val, end);
-    }
-}
-
-static void json_opt_str(FILE *f, const char *key, const char *val, const char *reason, const char *end) {
-    if (reason && *reason) {
-        fprintf(f, "\"%s\":null,\"%s_reason\":\"%s\"%s", key, key, reason, end);
-    } else if (val) {
-        fprintf(f, "\"%s\":\"", key);
-        for (; *val; val++) {
-            if (*val == '"' || *val == '\\') fputc('\\', f);
-            if ((unsigned char)*val >= 0x20) fputc(*val, f);
-        }
-        fprintf(f, "\"%s", end);
-    } else {
-        fprintf(f, "\"%s\":null,\"%s_reason\":\"empty\"%s", key, key, end);
-    }
-}
-
-static void json_opt_bool(FILE *f, const char *key, bool val, const char *reason, const char *end) {
-    if (reason && *reason) {
-        fprintf(f, "\"%s\":null,\"%s_reason\":\"%s\"%s", key, key, reason, end);
-    } else {
-        fprintf(f, "\"%s\":%s%s", key, val ? "true" : "false", end);
-    }
-}
-
 static const char *prop(const char *name) {
     static char v[8][PROP_VALUE_MAX];
     static int i;
@@ -353,10 +166,6 @@ static const char *prop(const char *name) {
 // What ran: no serial numbers, no build fingerprint
 static void json_passport(FILE *f) {
     extern const char *vk_gpu_desc(void), *vk_driver_desc(void), *launcher_app_version(void);
-    extern bool vk_fragment_shading_rate(void), vk_astc_hdr(void), vk_maintenance5(void), vk_sync2(void),
-                vk_dynamic_rendering(void), vk_external_memory_host(void), vk_map_memory_placed(void),
-                vk_external_memory_fd(void), vk_external_memory_dmabuf(void), vk_feedback_loop_layout(void);
-    extern uint32_t vk_mali_driver_major(void), vk_mali_driver_minor(void), vk_mem_strategy(void);
     static Power power;
     static int spirv = -1;
     static long pipelines = -1;
@@ -377,7 +186,7 @@ static void json_passport(FILE *f) {
     json_str(f, "model", prop("ro.product.model"), ",");
     json_str(f, "soc", prop("ro.soc.model"), ",");
     json_str(f, "apk", launcher_app_version(), ",");
-    json_str(f, "commit", BENCHMARK_COMMIT, ",");
+    json_str(f, "commit", BENCHMARK_COMMIT, ",");  // (benchmark_commit.h: written on every build)
     json_str(f, "game_version", "1.9.0", ",");
     json_str(f, "game_code", native_on() ? "native" : "recompiled", ",");
     fprintf(f, "\"settings\":{\"fps_mode\":%d,\"res_mode\":%d,\"upscaler\":%d,\"out_lines\":%d,\"antialias\":%d,\"aspect\":%d,"
@@ -387,21 +196,6 @@ static void json_passport(FILE *f) {
     json_str(f, "shader_cache_at_start", cache_at_start, ",");
     fprintf(f, "\"cache\":{\"spirv_files\":%d,\"pipeline_bytes\":%ld},", spirv, pipelines);
     json_power(f, "power", &power, ",");
-    fprintf(f, "\"capabilities\":{");
-    json_opt_bool(f, "fragment_shading_rate", vk_fragment_shading_rate(), "", ",");
-    json_opt_bool(f, "astc_hdr", vk_astc_hdr(), "", ",");
-    json_opt_bool(f, "maintenance5", vk_maintenance5(), "", ",");
-    json_opt_bool(f, "sync2", vk_sync2(), "", ",");
-    json_opt_bool(f, "dynamic_rendering", vk_dynamic_rendering(), "", ",");
-    json_opt_bool(f, "external_memory_host", vk_external_memory_host(), "", ",");
-    json_opt_bool(f, "map_memory_placed", vk_map_memory_placed(), "", ",");
-    json_opt_bool(f, "external_memory_fd", vk_external_memory_fd(), "", ",");
-    json_opt_bool(f, "external_memory_dmabuf", vk_external_memory_dmabuf(), "", ",");
-    json_opt_bool(f, "feedback_loop_layout", vk_feedback_loop_layout(), "", ",");
-    json_opt_int(f, "mali_driver_major", vk_mali_driver_major(), "", ",");
-    json_opt_int(f, "mali_driver_minor", vk_mali_driver_minor(), "", ",");
-    json_opt_int(f, "mem_strategy", vk_mem_strategy(), "", "");
-    fprintf(f, "},\n");
     fprintf(f, "\"pass\":\"cap30\"},\n");
 }
 
@@ -410,19 +204,21 @@ static void write_report(const char *status) {
     snprintf(tmp, sizeof tmp, "%s/report.json.tmp", out_dir);
     FILE *f = fopen(tmp, "w");
     if (!f) { LOG("[benchmark] can't write %s (errno %d)\n", tmp, errno); return; }
-    fprintf(f, "{\"report_format\":1,\"scene_format\":1,");
+    fprintf(f, "{\"report_format\":2,\"scene_format\":1,");
     json_str(f, "status", status, ",");
     if (nscenes && !strcmp(status, "running")) {
         fprintf(f, "\"at\":{\"scene\":\"%s\",\"repeat\":%d,", scenes[cur_scene].name, cur_repeat);
         json_str(f, "step", cur_step, "},");
     }
     fprintf(f, "\"repeats\":%d,\"warmup_s\":%d,\"calm_s\":%d,\"warmup_max_s\":%d,\"window_s\":%d,\n", repeats, warmup_s, calm_s, warmup_max_s, window_s);
+    fprintf(f, "\"thermal_max\":%d,\"thermal_wait_s\":%d,", thermal_max, thermal_wait_s);
     if (g_game_version == 190) json_passport(f);
     fprintf(f, "\"results\":[\n");
     for (int i = 0; i < nresults; i++) {
         const Result *r = &results[i];
         fprintf(f, "{\"scene\":\"%s\",\"repeat\":%d,", scenes[r->scene].name, r->repeat);
         json_str(f, "status", r->ok ? "ok" : "harness_error", ",");
+        fprintf(f, "\"cooling_s\":%.3f,\"thermal_before\":%d,\"thermal_after\":%d,", r->cooling_s, r->thermal_before, r->thermal_after);
         if (!r->ok) {
             json_str(f, "step", r->step, ",");
             json_str(f, "reason", r->why, r->frames ? "," : i + 1 < nresults ? "},\n" : "}\n");
@@ -430,86 +226,16 @@ static void write_report(const char *status) {
         }
         fprintf(f, "\"load_s\":%.1f,\"camera_s\":%.1f,\"warmup_s\":%.1f,\"frames\":%d,\"fps\":%.2f,\"low_1pct_fps\":%.2f,\"low_01pct_fps\":%.2f,\"over_50ms\":%d,",
                 r->load_s, r->camera_s, r->warmup_s, r->frames, r->fps, r->low1, r->low01, r->over50);
+        bench_trace_json(f, &r->trace);
+        json_pct(f, "game_period_ms", &r->frame);
         json_pct(f, "frame_ms", &r->frame);
         json_pct(f, "gpu_ms", &r->gpu);
         json_pct(f, "cpu_ms", &r->cpu);
         json_pct(f, "game_thread_ms", &r->game);
         json_pct(f, "render_thread_ms", &r->render);
-        json_pct(f, "present_ms", &r->present);
-        json_opt_double(f, "present_hz", r->present_hz, r->present.p50 < 0 ? "present timing not available" : "", ",");
-        fprintf(f, "\"skipped_draws\":%llu,\"skipped_building\":%llu,\"shader_compiles\":%llu,\"display_hz_start\":%.1f,\"display_hz_end\":%.1f,\"camera_err_deg\":%.2f,\"moved\":%.2f,",
-                (unsigned long long)r->skipped, (unsigned long long)r->skipped_building, (unsigned long long)r->compiles, r->hz_start, r->hz_end, r->cam_err, r->moved);
-        
-        // Cache state
-        json_opt_str(f, "cache_state", r->cache_state, "", ",");
-        json_opt_int(f, "spirv_files_before", r->spirv_files_before, "", ",");
-        json_opt_int(f, "spirv_files_after", r->spirv_files_after, "", ",");
-        json_opt_int(f, "pipeline_cache_bytes_before", (int)r->pipeline_cache_bytes_before, "", ",");
-        json_opt_int(f, "pipeline_cache_bytes_after", (int)r->pipeline_cache_bytes_after, "", ",");
-        
-        // Compiles and copies
-        json_opt_uint64(f, "upload_bytes", r->upload_bytes, "", ",");
-        json_opt_uint64(f, "feedback_copies", r->feedback_copies, "", ",");
-        json_opt_uint64(f, "feedback_reads", r->feedback_reads, "", ",");
-        json_opt_uint64(f, "inplace_breaks", r->inplace_breaks, "", ",");
-        json_opt_uint64(f, "pipe_binds", r->pipe_binds, "", ",");
-        json_opt_uint64(f, "set_binds", r->set_binds, "", ",");
-        json_opt_uint64(f, "cb_bytes0", r->cb_bytes[0], "", ",");
-        json_opt_uint64(f, "cb_bytes1", r->cb_bytes[1], "", ",");
-        json_opt_uint64(f, "cb_copied", r->cb_copied, "", ",");
-        json_opt_uint64(f, "cbwin", r->cbwin, "", ",");
-        
-        // Loads/stores
-        json_opt_uint64(f, "loads", r->loads, r->loads_reason, ",");
-        json_opt_uint64(f, "stores", r->stores, r->stores_reason, ",");
-        
-        // Copies
-        json_opt_uint64(f, "submissions", r->submissions, "", ",");
-        json_opt_uint64(f, "image_copies", r->image_copies, "", ",");
-        json_opt_uint64(f, "buffer_copies", r->buffer_copies, "", ",");
-        
-        // PSS
-        json_opt_int(f, "pss_mb_start", r->pss_mb_start, r->pss_reason, ",");
-        json_opt_int(f, "pss_mb_end", r->pss_mb_end, r->pss_reason, ",");
-        
-        // Temperatures
-        json_opt_double(f, "battery_temp_start", r->battery_temp_start, "", ",");
-        json_opt_double(f, "battery_temp_end", r->battery_temp_end, "", ",");
-        json_opt_double(f, "soc_temp_start", r->soc_temp_start, "", ",");
-        json_opt_double(f, "soc_temp_end", r->soc_temp_end, "", ",");
-        
-        // Memory pressure
-        json_opt_int(f, "memory_pressure_level", r->memory_pressure_level, r->mem_pressure_reason, ",");
-        json_opt_bool(f, "memory_pressure_low", r->memory_pressure_low, r->mem_pressure_reason, ",");
-        
-        // Build/GPU info
-        json_opt_str(f, "gpu_name", r->gpu_name, "", ",");
-        json_opt_str(f, "driver_name", r->driver_name, "", ",");
-        json_opt_str(f, "driver_version", r->driver_version, "", ",");
-        json_opt_int(f, "api_version", r->api_version, "", ",");
-        json_opt_bool(f, "fragment_shading_rate", r->fragment_shading_rate, "", ",");
-        json_opt_bool(f, "astc_hdr", r->astc_hdr, "", ",");
-        json_opt_bool(f, "maintenance5", r->maintenance5, "", ",");
-        json_opt_bool(f, "sync2", r->sync2, "", ",");
-        json_opt_bool(f, "dynamic_rendering", r->dynamic_rendering, "", ",");
-        json_opt_bool(f, "external_memory_host", r->external_memory_host, "", ",");
-        json_opt_bool(f, "map_memory_placed", r->map_memory_placed, "", ",");
-        json_opt_bool(f, "external_memory_fd", r->external_memory_fd, "", ",");
-        json_opt_bool(f, "external_memory_dmabuf", r->external_memory_dmabuf, "", ",");
-        json_opt_bool(f, "feedback_loop_layout", r->feedback_loop_layout, "", ",");
-        json_opt_int(f, "mali_driver_major", r->mali_driver_major, "", ",");
-        json_opt_int(f, "mali_driver_minor", r->mali_driver_minor, "", ",");
-        json_opt_int(f, "mem_strategy", r->mem_strategy, "", ",");
-        
-        // Target vs actual
-        json_opt_int(f, "target_fps", r->target_fps, "", ",");
-        json_opt_int(f, "actual_fps_mode", r->actual_fps_mode, "", ",");
-        json_opt_int(f, "target_res_mode", r->target_res_mode, "", ",");
-        json_opt_int(f, "actual_res_mode", r->actual_res_mode, "", ",");
-        json_opt_int(f, "out_lines", r->out_lines, "", ",");
-        json_opt_int(f, "upscaler", r->upscaler, "", ",");
-        json_opt_int(f, "antialias", r->antialias, "", "");
-        
+        fprintf(f, "\"skipped_draws\":%llu,\"skipped_building\":%llu,\"shader_compiles\":%llu,\"display_hz_start\":%.1f,\"display_hz_end\":%.1f,\"camera_err_deg\":%.2f,\"moved\":%.2f,\"y_settle\":%.2f,\"y_window_start\":%.2f,\"y_window_end\":%.2f,",
+                (unsigned long long)r->skipped, (unsigned long long)r->skipped_building, (unsigned long long)r->compiles, r->hz_start, r->hz_end, r->cam_err, r->moved,
+                r->y_settle, r->y_start, r->y_end);
         json_power(f, "power_start", &r->start, ",");
         json_power(f, "power_end", &r->end, "");
         fprintf(f, "}%s\n", i + 1 < nresults ? "," : "");
@@ -537,99 +263,18 @@ static void write_report(const char *status) {
     snprintf(tmp, sizeof tmp, "%s/report.csv.tmp", out_dir);
     if (!(f = fopen(tmp, "w"))) return;
     fprintf(f, "scene,repeat,status,step,frames,fps,frame_p50,frame_p95,frame_p99,low_1pct_fps,low_01pct_fps,over_50ms,gpu_p50,gpu_p95,gpu_p99,"
-               "cpu_p50,cpu_p95,cpu_p99,skipped_draws,skipped_building,shader_compiles,warmup_s,display_hz,thermal_start,thermal_end\n");
+               "cpu_p50,cpu_p95,cpu_p99,skipped_draws,skipped_building,shader_compiles,warmup_s,display_hz,thermal_start,thermal_end,y_settle,y_window_start,y_window_end\n");
     for (int i = 0; i < nresults; i++) {
         const Result *r = &results[i];
-        fprintf(f, "%s,%d,%s,%s,%d,%.2f,%.3f,%.3f,%.3f,%.2f,%.2f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%llu,%llu,%llu,%.1f,%.1f,%d,%d\n",
+        fprintf(f, "%s,%d,%s,%s,%d,%.2f,%.3f,%.3f,%.3f,%.2f,%.2f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%llu,%llu,%llu,%.1f,%.1f,%d,%d,%.2f,%.2f,%.2f\n",
                 scenes[r->scene].name, r->repeat, r->ok ? "ok" : "harness_error", r->ok ? "" : r->step, r->frames, r->fps, r->frame.p50, r->frame.p95,
                 r->frame.p99, r->low1, r->low01, r->over50, r->gpu.p50, r->gpu.p95, r->gpu.p99, r->cpu.p50, r->cpu.p95, r->cpu.p99,
-                (unsigned long long)r->skipped, (unsigned long long)r->skipped_building, (unsigned long long)r->compiles, r->warmup_s, r->hz_end, r->start.thermal, r->end.thermal);
+                (unsigned long long)r->skipped, (unsigned long long)r->skipped_building, (unsigned long long)r->compiles, r->warmup_s, r->hz_end, r->start.thermal, r->end.thermal,
+                r->y_settle, r->y_start, r->y_end);
     }
     fclose(f);
     snprintf(path, sizeof path, "%s/report.csv", out_dir);
     rename(tmp, path);
-}
-
-// Write the GPU metrics report (report.json) to the picked folder (same as log).
-// Called periodically (every 60s) and on clean shutdown when LARECOMP_GPU_METRICS=1.
-void gpu_metrics_write_report(void) {
-    if (!gpu_metrics_enabled()) return;
-
-    // Lock mutex for thread safety (render thread may be writing data)
-    extern pthread_mutex_t g_gpu_report_mutex;
-    pthread_mutex_lock(&g_gpu_report_mutex);
-
-    // Write JSON directly to a temp file via the native function (avoids buffer overflow)
-    extern void gpu_metrics_write_report_to_fd(int fd);
-    int fd = open("/data/local/tmp/gpu_report.json", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd >= 0) {
-        gpu_metrics_write_report_to_fd(fd);
-        close(fd);
-        
-        // Also copy to the picked folder via JNI
-        extern void android_write_gpu_report(const char *json);
-        
-        char json[8192];
-        char *p = json;
-        char *end = json + sizeof(json) - 1;
-        
-        int n = snprintf(p, end - p, "{\"timestamp_ns\":%llu,\"gpu_metrics\":{",
-                         (unsigned long long)plat_now_ns());
-        p += n;
-        n = snprintf(p, end - p, "\"pass_count\":%d,\"draw_calls_total\":%llu,\"passes\":[",
-                     gpu_metrics_pass_count, (unsigned long long)gpu_metrics_draw_calls_total);
-        p += n;
-        for (int i = 0; i < gpu_metrics_pass_count && i < 256; i++) {
-            n = snprintf(p, end - p,
-                "{\"name\":\"%s\",\"draw_calls\":%llu,\"start_gpu_ticks\":%llu,\"end_gpu_ticks\":%llu,"
-                "\"start_gpu_ns\":%llu,\"end_gpu_ns\":%llu,\"start_host_ns\":%llu,\"end_host_ns\":%llu,"
-                "\"duration_ms\":%.3f}",
-                gpu_metrics_passes[i].name,
-                (unsigned long long)gpu_metrics_passes[i].draw_calls,
-                (unsigned long long)gpu_metrics_passes[i].start_gpu_ticks,
-                (unsigned long long)gpu_metrics_passes[i].end_gpu_ticks,
-                (unsigned long long)gpu_metrics_passes[i].start_gpu_ns,
-                (unsigned long long)gpu_metrics_passes[i].end_gpu_ns,
-                (unsigned long long)gpu_metrics_passes[i].start_host_ns,
-                (unsigned long long)gpu_metrics_passes[i].end_host_ns,
-                gpu_metrics_passes[i].duration_ms);
-            p += n;
-            if (i + 1 < gpu_metrics_pass_count && i + 1 < 256) p += snprintf(p, end - p, ",");
-        }
-        n = snprintf(p, end - p, "],");
-        p += n;
-        n = snprintf(p, end - p, "\"gpu_time_ms\":{\"gbuffer\":%.3f,\"shadow\":%.3f,\"post\":%.3f,\"lighting\":%.3f,\"other\":%.3f},",
-                     gpu_metrics_gbuffer_ms, gpu_metrics_shadow_ms, gpu_metrics_post_ms, gpu_metrics_lighting_ms, gpu_metrics_other_ms);
-        p += n;
-        n = snprintf(p, end - p, "\"texture_memory\":{\"bc1\":%llu,\"astc\":%llu,\"rgba8\":%llu,\"bc4\":%llu,\"bc5\":%llu,\"bc7\":%llu,\"other\":%llu},",
-                     (unsigned long long)gpu_metrics_texture_memory_bc1,
-                     (unsigned long long)gpu_metrics_texture_memory_astc,
-                     (unsigned long long)gpu_metrics_texture_memory_rgba8,
-                     (unsigned long long)gpu_metrics_texture_memory_bc4,
-                     (unsigned long long)gpu_metrics_texture_memory_bc5,
-                     (unsigned long long)gpu_metrics_texture_memory_bc7,
-                     (unsigned long long)gpu_metrics_texture_memory_other);
-        p += n;
-        n = snprintf(p, end - p, "\"reuploads\":{\"after_eviction\":%llu,\"guest_rewrite\":%llu}}",
-                     (unsigned long long)vram_reupload_after_eviction(),
-                     (unsigned long long)vram_reupload_guest_rewrite());
-        p += n;
-        n = snprintf(p, end - p, "}}");
-        p += n;
-        
-        extern void android_write_gpu_report(const char *json);
-        android_write_gpu_report(json);
-    }
-
-    // Unlock mutex and reset data after report is written
-    pthread_mutex_unlock(&g_gpu_report_mutex);
-    gpu_metrics_pass_count = 0;
-    gpu_metrics_draw_calls_total = 0;
-    gpu_metrics_gbuffer_ms = 0;
-    gpu_metrics_shadow_ms = 0;
-    gpu_metrics_post_ms = 0;
-    gpu_metrics_lighting_ms = 0;
-    gpu_metrics_other_ms = 0;
 }
 
 // ------------------------------------------------------------------ the scene file
@@ -665,6 +310,12 @@ static bool parse_scenes(const char *path, char *err, size_t nerr) {
             else if (!strcmp(key, "warmup_s")) warmup_s = atoi(val);
             else if (!strcmp(key, "calm_s")) calm_s = atoi(val);
             else if (!strcmp(key, "warmup_max_s")) warmup_max_s = atoi(val);
+            else if (!strcmp(key, "thermal_max") || !strcmp(key, "thermal_wait_s")) {
+                char *end; errno = 0; long value = strtol(val, &end, 10);
+                if (errno || *end || value < -1 || value > 3600) { snprintf(err, nerr, "line %d: bad %s", n, key); ok = false; }
+                else if (!strcmp(key, "thermal_max")) thermal_max = (int)value;
+                else thermal_wait_s = (int)value;
+            }
             else if (!strcmp(key, "window_s")) window_s = atoi(val);
             else { snprintf(err, nerr, "line %d: unknown key %s", n, key); ok = false; }
             continue;
@@ -704,6 +355,9 @@ static bool parse_scenes(const char *path, char *err, size_t nerr) {
         warmup_max_s > 1800 || window_s < 5 || window_s > 600) {
         snprintf(err, nerr, "repeats 1-%d, warmup_s and calm_s 0-600, warmup_max_s up to 1800 and not under warmup_s, window_s 5-600", MAX_REPEATS);
         return false;
+    }
+    if (thermal_max < -1 || thermal_max > 6 || thermal_wait_s < 1 || thermal_wait_s > 3600) {
+        snprintf(err, nerr, "thermal_max -1 (disabled) or 0-6; thermal_wait_s 1-3600"); return false;
     }
     return true;
 }
@@ -790,8 +444,6 @@ static bool under(const char *dir, const char *p) {
 
 // Before the start screen and anything that opens a save or the settings
 void benchmark_init(void) {
-    extern void gpu_metrics_reset(void);
-    gpu_metrics_reset();
     const char *path = getenv("LARECOMP_BENCHMARK");
     if (!path || !*path) return;
     g_benchmark = true;
@@ -833,12 +485,13 @@ void benchmark_init(void) {
 static uint64_t time_mgr;
 static volatile bool hold_time, hold_weather;
 static volatile bool time_written;
-static enum { S_TITLE, S_ARRIVE, S_SETTLE, S_CAMERA, S_WARMUP, S_WINDOW, S_MEASURED, S_DONE } state;
+static enum { S_COOL, S_TITLE, S_ARRIVE, S_SETTLE, S_CAMERA, S_WARMUP, S_WINDOW, S_MEASURED, S_DONE } state;
 static uint64_t boot_t, phase_t, press_t, event_t, warm_t, calm_t, warm_dirty;
 static int good;
 static uint64_t skipped_t0, compiles_t0, building_t0;
 static double hz_start, load_s, camera_s, warm_s;
 static float pos0[3];
+static double y_settle;
 static Power power_start;
 
 static void set_step(const char *step) {
@@ -847,10 +500,26 @@ static void set_step(const char *step) {
 }
 
 static void next_or_exit(void);
+static _Atomic uint64_t reboot_deadline;
+
+// Called by the main thread while guest threads unwind; frame hooks no longer run here.
+void benchmark_reboot_poll(void) {
+    uint64_t deadline = atomic_load(&reboot_deadline);
+    if (!deadline || plat_now_ns() < deadline) return;
+    Result *r = &results[nresults++];
+    *r = (Result){.scene = cur_scene, .repeat = cur_repeat};
+    snprintf(r->step, sizeof r->step, "reboot");
+    snprintf(r->why, sizeof r->why, "guest threads did not stop within 60 s");
+    LOG("[benchmark] harness_error at reboot: %s\n", r->why);
+    write_report("harness_error");
+    // A live guest thread still owns old game memory: do not reset it or boot another scene.
+    exit(EXIT_FAILURE);
+}
 
 // In boot(), the game's code loaded, none of it running: the scene's save goes in place
 void benchmark_boot(void) {
     if (!g_benchmark) return;
+    atomic_store(&reboot_deadline, 0);
     if (g_game_version != 190) {
         char m[100];
         snprintf(m, sizeof m, "unsupported version %d.%d.%d: it runs on game version 1.9.0 only", g_game_version / 100, g_game_version / 10 % 10, g_game_version % 10);
@@ -859,7 +528,7 @@ void benchmark_boot(void) {
     for (;;) {
         char why[120] = "";
         hold_time = hold_weather = win_on = false;
-        time_mgr = 0, state = S_TITLE, boot_t = phase_t = press_t = event_t = 0, good = 0;
+        time_mgr = 0, state = thermal_max < 0 ? S_TITLE : S_COOL, boot_t = phase_t = press_t = event_t = 0, good = 0;
         if (prepare_save(&scenes[cur_scene], why, sizeof why)) break;
         Result *r = &results[nresults++];
         *r = (Result){.scene = cur_scene, .repeat = cur_repeat};
@@ -869,7 +538,10 @@ void benchmark_boot(void) {
         next_or_exit();
     }
     LOG("[benchmark] scene %s, repeat %d: from a scratch copy of %s\n", scenes[cur_scene].name, cur_repeat, source);
-    set_step("title");
+    bench_trace_begin();
+    previous_long = false;
+    cooling_s = 0; cool_poll = 0; thermal_before = thermal_after = -1;
+    set_step(thermal_max < 0 ? "title" : "cooling");
 }
 
 // ------------------------------------------------------------------ reads
@@ -918,10 +590,15 @@ void benchmark_vfr(void) {
 
 // (vulkan/exec.c) each presented frame
 void benchmark_frame(double period, double busy, double game, double render, double gpu) {
+    // The GPU accumulator spans the hitch and the next frame; neither is a per-frame sample.
+    bool long_frame = period > 100;
+    if (previous_long) gpu = -1;
+    previous_long = long_frame;
+    if (long_frame || gpu <= 0) gpu = -1;
+    bench_trace_frame(cur_step, win_on, period, busy, game, render, gpu);
     if (!win_on || win_n >= win_cap) return;
     float *r = win[win_n];
-    // (the frame after a long one: vk_pace_frame's GPU time has both in it)
-    r[0] = (float)period, r[1] = (float)busy, r[2] = (float)game, r[3] = (float)render, r[4] = win_n && win[win_n - 1][4] < 0 ? -1 : (float)gpu;
+    r[0] = (float)period, r[1] = (float)busy, r[2] = (float)game, r[3] = (float)render, r[4] = (float)gpu;
     win_n = win_n + 1;
 }
 
@@ -950,18 +627,6 @@ static double low_fps(double share) {
     return sum > 0 ? 1000.0 * k / sum : 0;
 }
 
-static void write_frames(void) {
-    char path[1200];
-    snprintf(path, sizeof path, "%s/frames.csv", out_dir);
-    bool fresh = access(path, F_OK) != 0;
-    FILE *f = fopen(path, "a");
-    if (!f) return;
-    if (fresh) fprintf(f, "scene,repeat,frame,period_ms,cpu_ms,game_ms,render_ms,gpu_ms\n");
-    for (int i = 0; i < win_n; i++)
-        fprintf(f, "%s,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f\n", scenes[cur_scene].name, cur_repeat, i, win[i][0], win[i][1], win[i][2], win[i][3], win[i][4]);
-    fclose(f);
-}
-
 static void next_or_exit(void) {
     if (++cur_scene == nscenes) cur_scene = 0, cur_repeat++;
     if (cur_repeat < repeats) return;
@@ -977,6 +642,8 @@ static void end_scene(Result *r, bool ok, const char *step, const char *why) {
         r = &results[nresults];
         *r = (Result){.scene = cur_scene, .repeat = cur_repeat};
     }
+    if (!r->frames) bench_trace_finish(out_dir, scenes[cur_scene].name, cur_repeat, &r->trace);
+    r->cooling_s = cooling_s; r->thermal_before = thermal_before; r->thermal_after = thermal_after;
     nresults++;
     r->ok = ok;
     if (!ok) {
@@ -989,6 +656,8 @@ static void end_scene(Result *r, bool ok, const char *step, const char *why) {
     }
     state = S_DONE;
     next_or_exit();  // (the last one ends here)
+    atomic_store(&reboot_deadline, plat_now_ns() + 60000000000ull);
+    cur_step = "reboot";
     write_report("running");
     rt_request_reboot(RT_REBOOT_GAME);
 }
@@ -997,25 +666,6 @@ extern uint64_t vk_skipped_total(void), vk_compiles_total(void), vk_skipped_buil
 
 static Result *measure(void) {
     extern double vk_display_hz(void);
-    extern uint64_t vk_upload_bytes(void), vk_feedback_copies(void), vk_feedback_reads(void),
-                    vk_inplace_breaks(void), vk_pipe_binds(void), vk_set_binds(void),
-                    vk_cb_bytes(int), vk_cb_copied(void), vk_cbwin(void),
-                    vk_submissions(void), vk_image_copies(void), vk_buffer_copies(void);
-    extern int vk_pss_mb(void);
-    extern const char *vk_gpu_desc(void), *vk_driver_desc(void), *vk_driver_version(void);
-    extern uint32_t vk_api_version(void), vk_mali_driver_major(void), vk_mali_driver_minor(void), vk_mem_strategy(void);
-    extern bool vk_fragment_shading_rate(void), vk_astc_hdr(void), vk_maintenance5(void), vk_sync2(void),
-                vk_dynamic_rendering(void), vk_external_memory_host(void), vk_map_memory_placed(void),
-                vk_external_memory_fd(void), vk_external_memory_dmabuf(void), vk_feedback_loop_layout(void);
-    extern int fps_mode_now(void);
-    // GPU metrics (LARECOMP_GPU_METRICS=1)
-    extern bool gpu_metrics_enabled(void);
-    extern void gpu_metrics_begin_pass(void);
-    extern void gpu_metrics_end_pass(void);
-    extern void gpu_metrics_collect(void *r);
-    extern void gpu_metrics_reset(void);
-    extern bool vk_shader_core_properties_available(void);
-    
     Result *r = &results[nresults];
     *r = (Result){.scene = cur_scene, .repeat = cur_repeat, .load_s = load_s, .camera_s = camera_s, .warmup_s = warm_s, .frames = win_n, .start = power_start, .hz_start = hz_start};
     r->frame = percentiles(0);
@@ -1031,186 +681,20 @@ static Result *measure(void) {
     r->game = percentiles(2);
     r->render = percentiles(3);
     r->gpu = percentiles(4);
-    r->present = (Pct){-1, -1, -1};  // not separately tracked yet
-    r->present_hz = -1;
     r->skipped = vk_skipped_total() - skipped_t0;
     r->compiles = vk_compiles_total() - compiles_t0;
     r->skipped_building = vk_skipped_building_total() - building_t0;
     r->hz_end = vk_display_hz();
     read_power(&r->end);
-    write_frames();
-    
-    // Cache state
-    snprintf(r->cache_state, sizeof r->cache_state, "%s", cache_at_start);
-    // SPIR-V cache count
-    DIR *d = opendir("cache/spirv");
-    r->spirv_files_before = 0;
-    if (d) {
-        for (struct dirent *e; (e = readdir(d));) if (e->d_name[0] != '.') r->spirv_files_before++;
-        closedir(d);
-    }
-    // Pipeline cache size
-    struct stat sb;
-    r->pipeline_cache_bytes_before = stat("cache/vk_pipelines.bin", &sb) ? 0 : (long)sb.st_size;
-    // After (same for now - will be updated on next run)
-    r->spirv_files_after = r->spirv_files_before;
-    r->pipeline_cache_bytes_after = r->pipeline_cache_bytes_before;
-    
-    // Compiles and copies
-    r->upload_bytes = vk_upload_bytes();
-    r->feedback_copies = vk_feedback_copies();
-    r->feedback_reads = vk_feedback_reads();
-    r->inplace_breaks = vk_inplace_breaks();
-    r->pipe_binds = vk_pipe_binds();
-    r->set_binds = vk_set_binds();
-    r->cb_bytes[0] = vk_cb_bytes(0);
-    r->cb_bytes[1] = vk_cb_bytes(1);
-    r->cb_copied = vk_cb_copied();
-    r->cbwin = vk_cbwin();
-    
-    // Loads/stores (GPU counters - not available without vendor extensions)
-    r->loads = 0;
-    snprintf(r->loads_reason, sizeof r->loads_reason, "GPU counter extension not available (VK_EXT_pipeline_creation_feedback / AMD / NVIDIA specific)");
-    r->stores = 0;
-    snprintf(r->stores_reason, sizeof r->stores_reason, "GPU counter extension not available");
-    
-    // Copies
-    r->submissions = vk_submissions();
-    r->image_copies = vk_image_copies();
-    r->buffer_copies = vk_buffer_copies();
-    
-    // PSS
-    r->pss_mb_start = vk_pss_mb();
-    r->pss_mb_end = r->pss_mb_start;  // will be updated after
-    snprintf(r->pss_reason, sizeof r->pss_reason, "polled once per second via JNI");
-    
-    // Temperatures
-    r->battery_temp_start = r->start.batt_temp;
-    r->battery_temp_end = r->end.batt_temp;
-    r->soc_temp_start = r->start.soc_temp;
-    r->soc_temp_end = r->end.soc_temp;
-    
-    // Memory pressure
-    r->memory_pressure_level = r->start.thermal >= 0 ? r->start.thermal : -1;
-    r->memory_pressure_low = r->start.headroom >= 0 && r->start.headroom >= 0.9f;
-    snprintf(r->mem_pressure_reason, sizeof r->mem_pressure_reason, "from PowerManager thermal status + headroom");
-    
-    // Build/GPU info
-    json_str(NULL, "gpu", vk_gpu_desc(), "");  // just to call it
-    snprintf(r->gpu_name, sizeof r->gpu_name, "%s", vk_gpu_desc());
-    snprintf(r->driver_name, sizeof r->driver_name, "%s", vk_driver_desc());
-    snprintf(r->driver_version, sizeof r->driver_version, "%s", vk_driver_version());
-    r->api_version = vk_api_version();
-    r->fragment_shading_rate = vk_fragment_shading_rate();
-    r->astc_hdr = vk_astc_hdr();
-    r->maintenance5 = vk_maintenance5();
-    r->sync2 = vk_sync2();
-    r->dynamic_rendering = vk_dynamic_rendering();
-    r->external_memory_host = vk_external_memory_host();
-    r->map_memory_placed = vk_map_memory_placed();
-    r->external_memory_fd = vk_external_memory_fd();
-    r->external_memory_dmabuf = vk_external_memory_dmabuf();
-    r->feedback_loop_layout = vk_feedback_loop_layout();
-    r->mali_driver_major = vk_mali_driver_major();
-    r->mali_driver_minor = vk_mali_driver_minor();
-    r->mem_strategy = vk_mem_strategy();
-    
-    // GPU metrics (LARECOMP_GPU_METRICS=1)
-    extern bool gpu_metrics_enabled(void);
-    extern int gpu_metrics_pass_count;
-    extern uint64_t gpu_metrics_draw_calls_total;
-    extern GpuMetricsPass gpu_metrics_passes[256];
-    extern uint64_t gpu_metrics_draw_calls_total;
-    extern uint64_t gpu_metrics_texture_memory_bc1;
-    extern uint64_t gpu_metrics_texture_memory_astc;
-    extern uint64_t gpu_metrics_texture_memory_rgba8;
-    extern uint64_t gpu_metrics_texture_memory_bc4;
-    extern uint64_t gpu_metrics_texture_memory_bc5;
-    extern uint64_t gpu_metrics_texture_memory_bc7;
-    extern uint64_t gpu_metrics_texture_memory_other;
-    extern bool gpu_metrics_on;
-    extern double gpu_metrics_gbuffer_ms;
-    extern double gpu_metrics_shadow_ms;
-    extern double gpu_metrics_post_ms;
-    extern double gpu_metrics_lighting_ms;
-    extern double gpu_metrics_other_ms;
-    extern uint64_t vram_reupload_after_eviction(void);
-    extern uint64_t vram_reupload_guest_rewrite(void);
-    
-    if (gpu_metrics_enabled()) {
-        r->gpu_metrics = true;
-        r->pass_count = gpu_metrics_pass_count;
-        r->draw_calls_total = gpu_metrics_draw_calls_total;
-        for (int i = 0; i < 32 && i < gpu_metrics_pass_count; i++) {
-            r->passes[i].draw_calls = gpu_metrics_passes[i].draw_calls;
-            r->passes[i].start_gpu_ticks = gpu_metrics_passes[i].start_gpu_ticks;
-            r->passes[i].end_gpu_ticks = gpu_metrics_passes[i].end_gpu_ticks;
-            r->passes[i].start_gpu_ns = gpu_metrics_passes[i].start_gpu_ns;
-            r->passes[i].end_gpu_ns = gpu_metrics_passes[i].end_gpu_ns;
-            r->passes[i].start_host_ns = gpu_metrics_passes[i].start_host_ns;
-            r->passes[i].end_host_ns = gpu_metrics_passes[i].end_host_ns;
-            r->passes[i].duration_ms = gpu_metrics_passes[i].duration_ms;
-            strncpy(r->passes[i].name, gpu_metrics_passes[i].name, 31);
-        }
-        extern double gpu_metrics_gbuffer_ms;
-        extern double gpu_metrics_shadow_ms;
-        extern double gpu_metrics_post_ms;
-        extern double gpu_metrics_lighting_ms;
-        extern double gpu_metrics_other_ms;
-        r->gpu_gbuffer_ms = gpu_metrics_gbuffer_ms;
-        r->gpu_shadow_ms = gpu_metrics_shadow_ms;
-        r->gpu_post_ms = gpu_metrics_post_ms;
-        r->gpu_lighting_ms = gpu_metrics_lighting_ms;
-        r->gpu_other_ms = gpu_metrics_other_ms;
-        r->texture_memory_bc1 = 0;
-        r->texture_memory_astc = 0;
-        r->texture_memory_rgba8 = 0;
-        r->texture_memory_bc4 = 0;
-        r->texture_memory_bc5 = 0;
-        r->texture_memory_bc7 = 0;
-        r->texture_memory_other = 0;
-        extern uint64_t gpu_metrics_texture_memory_bc1;
-        extern uint64_t gpu_metrics_texture_memory_astc;
-        extern uint64_t gpu_metrics_texture_memory_rgba8;
-        extern uint64_t gpu_metrics_texture_memory_bc4;
-        extern uint64_t gpu_metrics_texture_memory_bc5;
-        extern uint64_t gpu_metrics_texture_memory_bc7;
-        extern uint64_t gpu_metrics_texture_memory_other;
-        r->texture_memory_bc1 = gpu_metrics_texture_memory_bc1;
-        r->texture_memory_astc = gpu_metrics_texture_memory_astc;
-        r->texture_memory_rgba8 = gpu_metrics_texture_memory_rgba8;
-        r->texture_memory_bc4 = gpu_metrics_texture_memory_bc4;
-        r->texture_memory_bc5 = gpu_metrics_texture_memory_bc5;
-        r->texture_memory_bc7 = gpu_metrics_texture_memory_bc7;
-        r->texture_memory_other = gpu_metrics_texture_memory_other;
-        r->reupload_after_eviction = vram_reupload_after_eviction();
-        r->reupload_guest_rewrite = vram_reupload_guest_rewrite();
-        snprintf(r->gpu_metrics_reason, sizeof r->gpu_metrics_reason, "collected");
-        extern bool vk_shader_core_properties_available(void);
-        if (!vk_shader_core_properties_available()) {
-            snprintf(r->shader_core_reason, sizeof r->shader_core_reason, "VK_ARM_shader_core_properties not available");
-        } else {
-            snprintf(r->shader_core_reason, sizeof r->shader_core_reason, "available (see log for pixelRate/texelRate/fmaRate)");
-        }
-    } else {
-        snprintf(r->gpu_metrics_reason, sizeof r->gpu_metrics_reason, "disabled (set LARECOMP_GPU_METRICS=1)");
-    }
-    
-    // Target vs actual
-    r->target_fps = g_settings.fps_mode;
-    r->actual_fps_mode = fps_mode_now();
-    r->target_res_mode = g_settings.res_mode;
-    r->actual_res_mode = g_settings.res_mode;  // same for now
-    r->out_lines = g_settings.out_lines;
-    r->upscaler = g_settings.upscaler;
-    r->antialias = g_settings.antialias;
-
-    // GPU metrics (LARECOMP_GPU_METRICS=1)
-    if (gpu_metrics_enabled()) {
-        gpu_metrics_collect(r);
-    }
-    
+    bench_trace_finish(out_dir, scenes[cur_scene].name, cur_repeat, &r->trace);
     return r;
+}
+
+// Link's height against the scene's: off by more than Y_TOLERANCE, the reason for a harness_error at "position"
+static bool off_height(const char *when, float y, const Scene *s, char *why, size_t n) {
+    if (fabs(y - s->pos[1]) <= Y_TOLERANCE) return false;
+    snprintf(why, n, "Link at height %.2f %s, the scene's %.2f (tolerance %.1f): fell, swimming or on something?", y, when, s->pos[1], Y_TOLERANCE);
+    return true;
 }
 
 void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
@@ -1231,6 +715,23 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
     if (angles) ey = wrap180(s->yaw - yaw), ep = s->pitch - pitch;
 
     switch (state) {
+    case S_COOL: {
+        if (!phase_t) phase_t = t;
+        cooling_s = (t - phase_t) / 1e9;
+        if (title && t >= cool_poll) {
+            Power power; read_power(&power);
+            cool_poll = t + 1000000000ull;
+            if (thermal_before < 0) thermal_before = power.thermal;
+            thermal_after = power.thermal;
+            int decision = bench_cooling_check(thermal_max, power.thermal, cooling_s, thermal_wait_s);
+            if (decision == -1) { end_scene(NULL, false, "cooling", "thermal status unavailable"); break; }
+            if (decision == 1) {
+                state = S_TITLE; boot_t = t; phase_t = t; set_step("title"); break;
+            }
+        }
+        if ((t - phase_t) / 1e9 >= thermal_wait_s) end_scene(NULL, false, "cooling", "thermal wait timed out");
+        break;
+    }
     case S_TITLE:  // A on the title screen (Continue) until the game has loaded; the count starts at the first in-world frame
         if (title && t - press_t > 2000000000ull) press_t = t;
         if (title && t - press_t < 330000000ull) *b = 1;
@@ -1259,6 +760,9 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
         break;
     case S_SETTLE:
         if (since >= SETTLE_S) {
+            char why[120];
+            y_settle = pos[1];
+            if (off_height("after the settle", pos[1], s, why, sizeof why)) { end_scene(NULL, false, "position", why); break; }
             phase_t = t;
             state = S_CAMERA;
             set_step("camera");
@@ -1297,11 +801,14 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
         warm_s = (t - warm_t) / 1e9;
         if ((since >= warmup_s && (t - calm_t) / 1e9 >= calm_s) || warm_s >= warmup_max_s) {
             extern double vk_display_hz(void);
+            char why[120];
+            if (off_height("at the window's start", pos[1], s, why, sizeof why)) { end_scene(NULL, false, "position", why); break; }
             int cap = window_s * 130 + 64;  // (more than the panel's 120 Hz could present)
             if (cap > win_cap) {
                 free(win), free(g_sort);
                 win = malloc(sizeof(float[5]) * (size_t)cap);
                 g_sort = malloc(sizeof(float) * (size_t)cap);
+                if (!win || !g_sort) stop_run("out_of_memory", "cannot allocate the measurement window");
                 win_cap = cap;
             }
             memcpy(pos0, pos, sizeof pos0);
@@ -1319,16 +826,21 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
     case S_WINDOW: {
         const char *bad = event ? "an event started" : !world ? "left the world" : framepace_target() != TARGET_FPS ? "the frame rate target isn't 30" : NULL;
         if (bad) end_scene(NULL, false, "window", bad);
-        else if (since >= window_s) win_on = false, state = S_MEASURED;
+        else if (since >= window_s) { win_on = false; state = S_MEASURED; phase_t = t; set_step("drain"); }
         break;
     }
-    case S_MEASURED: {  // (a frame later: the window's last frame is written)
+    case S_MEASURED: {
+        if (since < 1) break;  // drain delayed display-timing feedback for the window
         if (!win_n) { end_scene(NULL, false, "window", "no frames recorded"); break; }
         Result *r = measure();
         r->cam_err = hypot(ey, ep);
         r->moved = hypot(pos[0] - pos0[0], pos[2] - pos0[2]);
+        r->y_settle = y_settle, r->y_start = pos0[1], r->y_end = pos[1];
+        char why[120];
+        bool off_y = off_height("at the window's end", pos[1], s, why, sizeof why);
         double drift = fabs(RDF(time_mgr + TM_TIME) - s->time);
         if (!angles) end_scene(r, false, "check", "the camera can't be read");
+        else if (off_y) end_scene(r, false, "position", why);
         else if (r->moved > MOVE_TOLERANCE) end_scene(r, false, "check", "Link moved in the window");
         else if (r->cam_err > CAM_DRIFT) end_scene(r, false, "check", "the camera drifted in the window");
         else if (drift > TIME_DRIFT) end_scene(r, false, "check", "the time of day didn't hold");

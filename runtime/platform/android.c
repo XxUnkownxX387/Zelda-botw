@@ -22,11 +22,8 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
-
-// Mutex for GPU metrics report thread safety
-pthread_mutex_t g_gpu_report_mutex = PTHREAD_MUTEX_INITIALIZER;
 #include <sys/system_properties.h>
+#include <sys/syscall.h>
 #include <sys/ucontext.h>
 #include <time.h>
 #include <unistd.h>
@@ -35,7 +32,6 @@ pthread_mutex_t g_gpu_report_mutex = PTHREAD_MUTEX_INITIALIZER;
 #include "../paths.h"
 #include "../platform.h"
 #include "../rt.h"
-#include "../settings.h"
 #include "../../android/common/guest_window.h"
 
 uint64_t g_guest_lo;  // the window's start (rt.h GUEST_LO), set by plat_reserve_guest before main()
@@ -72,6 +68,37 @@ static void log_file_line(const char *line) {
     pthread_mutex_unlock(&g_logf_lock);
 }
 
+// The phone's own vibration motor (BOTWRecompAndroidActivity.vibrateDevice): amplitude 1-255 for ms, 0 stops it.
+// From the SDL thread (hle/input.c input_rumble_apply).
+void plat_vibrate(int amplitude, int ms) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return;
+    jclass c = (*env)->GetObjectClass(env, act);
+    static jmethodID m;
+    if (!m) m = (*env)->GetStaticMethodID(env, c, "vibrateDevice", "(II)V");
+    if (m) (*env)->CallStaticVoidMethod(env, c, m, (jint)amplitude, (jint)ms);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env, c);
+    (*env)->DeleteLocalRef(env, act);
+}
+
+// The fastest refresh rate the screen offers at its current resolution (BOTWRecompAndroidActivity.maxRefreshRate;
+// SDL registers only the current mode): 0 unknown.
+float plat_max_refresh_hz(void) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return 0;
+    float hz = 0;
+    jclass c = (*env)->GetObjectClass(env, act);
+    jmethodID m = (*env)->GetStaticMethodID(env, c, "maxRefreshRate", "()F");
+    if (m) hz = (*env)->CallStaticFloatMethod(env, c, m);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); hz = 0; }
+    (*env)->DeleteLocalRef(env, c);
+    (*env)->DeleteLocalRef(env, act);
+    return hz;
+}
+
 static int picked_folder_log(bool first) {  // BOTWRecompAndroidActivity.openLog: a descriptor, -1 without a usable folder
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     jobject act = (jobject)SDL_GetAndroidActivity();
@@ -98,21 +125,6 @@ static void log_file_begin(FILE *f, const char *root_file) {
         fwrite(g_early, 1, g_early_n, f);
     }
     fflush(f);
-}
-
-// The phone's own vibration motor (BOTWRecompAndroidActivity.vibrateDevice): amplitude 1-255 for ms, 0 stops it.
-// From the SDL thread (hle/input.c input_rumble_apply).
-void plat_vibrate(int amplitude, int ms) {
-    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
-    jobject act = (jobject)SDL_GetAndroidActivity();
-    if (!env || !act) return;
-    jclass c = (*env)->GetObjectClass(env, act);
-    static jmethodID m;
-    if (!m) m = (*env)->GetStaticMethodID(env, c, "vibrateDevice", "(II)V");
-    if (m) (*env)->CallStaticVoidMethod(env, c, m, (jint)amplitude, (jint)ms);
-    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-    (*env)->DeleteLocalRef(env, c);
-    (*env)->DeleteLocalRef(env, act);
 }
 
 void android_log_file(bool on) {
@@ -142,156 +154,6 @@ void android_log_file(bool on) {
         }
     }
     pthread_mutex_unlock(&g_logf_lock);
-}
-
-// Write the GPU metrics report (report.json) to the picked folder (same as log).
-// Called from benchmark.c when LARECOMP_GPU_METRICS=1.
-void android_write_gpu_report(const char *json) {
-    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
-    if (!env) return;
-    jclass activity = (*env)->FindClass(env, "com/botwrecompandroid/BOTWRecompAndroidActivity");
-    if (!activity) return;
-    jmethodID m = (*env)->GetStaticMethodID(env, activity, "writeReport", "(Ljava/lang/String;)I");
-    if (!m) return;
-    jstring jjson = (*env)->NewStringUTF(env, json);
-    if (!jjson) return;
-    (*env)->CallStaticIntMethod(env, activity, m, jjson);
-}
-
-// Write GPU metrics report directly to a file descriptor (avoids buffer overflow).
-// Called from C code via gpu_metrics_write_report_to_fd().
-void gpu_metrics_write_report_to_fd(int fd) {
-    extern int gpu_metrics_pass_count;
-    extern uint64_t gpu_metrics_draw_calls_total;
-    extern double gpu_metrics_gbuffer_ms;
-    extern double gpu_metrics_shadow_ms;
-    extern double gpu_metrics_post_ms;
-    extern double gpu_metrics_lighting_ms;
-    extern double gpu_metrics_other_ms;
-    extern uint64_t gpu_metrics_texture_memory_bc1;
-    extern uint64_t gpu_metrics_texture_memory_astc;
-    extern uint64_t gpu_metrics_texture_memory_rgba8;
-    extern uint64_t gpu_metrics_texture_memory_bc4;
-    extern uint64_t gpu_metrics_texture_memory_bc5;
-    extern uint64_t gpu_metrics_texture_memory_bc7;
-    extern uint64_t gpu_metrics_texture_memory_other;
-    extern uint64_t vram_reupload_after_eviction(void);
-    extern uint64_t vram_reupload_guest_rewrite(void);
-    extern uint64_t plat_now_ns(void);
-    extern struct { 
-        char name[32];
-        uint64_t draw_calls;
-        uint64_t start_gpu_ticks;
-        uint64_t end_gpu_ticks;
-        uint64_t start_gpu_ns;
-        uint64_t end_gpu_ns;
-        uint64_t start_host_ns;
-        uint64_t end_host_ns;
-        double duration_ms;
-    } gpu_metrics_passes[256];
-    
-    char buf[4096];
-    int n;
-    int f = fd;
-    
-    n = snprintf(buf, sizeof buf, "{\"timestamp_ns\":%llu,\"gpu_metrics\":{",
-                 (unsigned long long)plat_now_ns());
-    write(f, buf, n);
-    
-    n = snprintf(buf, sizeof buf, "\"pass_count\":%d,\"draw_calls_total\":%llu,\"passes\":[",
-                 gpu_metrics_pass_count, (unsigned long long)gpu_metrics_draw_calls_total);
-    write(f, buf, n);
-    
-    for (int i = 0; i < gpu_metrics_pass_count && i < 256; i++) {
-        n = snprintf(buf, sizeof buf,
-            "{\"name\":\"%s\",\"draw_calls\":%llu,\"start_gpu_ticks\":%llu,\"end_gpu_ticks\":%llu,"
-            "\"start_gpu_ns\":%llu,\"end_gpu_ns\":%llu,\"start_host_ns\":%llu,\"end_host_ns\":%llu,"
-            "\"duration_ms\":%.3f}",
-            gpu_metrics_passes[i].name,
-            (unsigned long long)gpu_metrics_passes[i].draw_calls,
-            (unsigned long long)gpu_metrics_passes[i].start_gpu_ticks,
-            (unsigned long long)gpu_metrics_passes[i].end_gpu_ticks,
-            (unsigned long long)gpu_metrics_passes[i].start_gpu_ns,
-            (unsigned long long)gpu_metrics_passes[i].end_gpu_ns,
-            (unsigned long long)gpu_metrics_passes[i].start_host_ns,
-            (unsigned long long)gpu_metrics_passes[i].end_host_ns,
-            gpu_metrics_passes[i].duration_ms);
-        write(f, buf, n);
-        if (i + 1 < gpu_metrics_pass_count && i + 1 < 256) {
-            write(f, ",", 1);
-        }
-    }
-    write(f, "],", 2);
-    
-    n = snprintf(buf, sizeof buf,
-        "\"gpu_time_ms\":{\"gbuffer\":%.3f,\"shadow\":%.3f,\"post\":%.3f,\"lighting\":%.3f,\"other\":%.3f},",
-        gpu_metrics_gbuffer_ms, gpu_metrics_shadow_ms, gpu_metrics_post_ms, gpu_metrics_lighting_ms, gpu_metrics_other_ms);
-    write(f, buf, n);
-    
-    n = snprintf(buf, sizeof buf,
-        "\"texture_memory\":{\"bc1\":%llu,\"astc\":%llu,\"rgba8\":%llu,\"bc4\":%llu,\"bc5\":%llu,\"bc7\":%llu,\"other\":%llu},",
-        (unsigned long long)gpu_metrics_texture_memory_bc1,
-        (unsigned long long)gpu_metrics_texture_memory_astc,
-        (unsigned long long)gpu_metrics_texture_memory_rgba8,
-        (unsigned long long)gpu_metrics_texture_memory_bc4,
-        (unsigned long long)gpu_metrics_texture_memory_bc5,
-        (unsigned long long)gpu_metrics_texture_memory_bc7,
-        (unsigned long long)gpu_metrics_texture_memory_other);
-    write(f, buf, n);
-    
-    n = snprintf(buf, sizeof buf,
-        "\"reuploads\":{\"after_eviction\":%llu,\"guest_rewrite\":%llu}}",
-        (unsigned long long)vram_reupload_after_eviction(),
-        (unsigned long long)vram_reupload_guest_rewrite());
-    write(f, buf, n);
-    
-    close(f);
-}
-
-// JNI wrapper for writing GPU metrics report to file descriptor.
-// Called from Java nativeWriteGpuReportToFd(int fd).
-JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeWriteGpuReportToFd(
-        JNIEnv *env, jclass cls, jint fd) {
-    (void)env; (void)cls;
-    gpu_metrics_write_report_to_fd((int)fd);
-}
-
-// Periodic GPU metrics report writer (every 60 seconds).
-static pthread_t g_gpu_report_thread;
-static bool g_gpu_report_thread_running = false;
-// Mutex declared at file top
-
-static void *gpu_report_writer(void *arg) {
-    (void)arg;
-    while (g_gpu_report_thread_running) {
-        sleep(60);  // Wait 60 seconds
-        if (!g_gpu_report_thread_running) break;
-        extern bool gpu_metrics_enabled(void);
-        if (gpu_metrics_enabled()) {
-            pthread_mutex_lock(&g_gpu_report_mutex);
-            extern void gpu_metrics_write_report(void);
-            gpu_metrics_write_report();
-            pthread_mutex_unlock(&g_gpu_report_mutex);
-        }
-    }
-    return NULL;
-}
-
-// Start the periodic GPU metrics report writer (called when GPU metrics are enabled).
-void android_start_gpu_report_writer(void) {
-    if (g_gpu_report_thread_running) return;
-    g_gpu_report_thread_running = true;
-    if (pthread_create(&g_gpu_report_thread, NULL, gpu_report_writer, NULL) == 0) {
-        pthread_detach(g_gpu_report_thread);
-        LOG("[gpu-metrics] periodic report writer started (every 60s)\n");
-    } else {
-        g_gpu_report_thread_running = false;
-    }
-}
-
-// Stop the periodic GPU metrics report writer (called on shutdown).
-void android_stop_gpu_report_writer(void) {
-    g_gpu_report_thread_running = false;
 }
 
 static void log_line(const char *line) {
@@ -357,9 +219,9 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
             return false;
         }
         g_guest_lo = base;
-        fprintf(stderr, "[android] guest window %#llx-%#llx\n", (unsigned long long)base, (unsigned long long)(base + hi - lo));
         const char *app = getenv("LARECOMP_APP");  // (the activity: version, versionCode, phone, Android)
         if (app && *app) fprintf(stderr, "BOTWRecompAndroid %s\n", app);
+        fprintf(stderr, "[android] guest window %#llx-%#llx\n", (unsigned long long)base, (unsigned long long)(base + hi - lo));
         const char *last = getenv("LARECOMP_LAST_EXIT");  // (the activity: ApplicationExitInfo)
         if (last && *last) fprintf(stderr, "[android] the last run ended: %s\n", last);
         const char *boot = getenv("LARECOMP_BOOT_STATE");
@@ -412,6 +274,15 @@ void plat_commit(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
 static uint64_t wt_lo, wt_hi;
 static uint8_t *wt_state;  // per 4 KB page: 0 not tracked (counts as written), 1 read-only since asked, 2 written since
                            // (all three: tentative definitions, declared above plat_reset_guest)
+// A write fault reopens the run of still-read-only pages around the faulting one, up to wt_frun pages each way
+// (LARECOMP_WT_FAULT_RUN_KB, default 1024), in one mprotect, instead of a page (and the next) per fault. Each page made
+// writable alone in a read-only stretch splits the window's mapping in three, and the pieces never merge again: that
+// is how a Mali in the copy mode reached Android's ~65000 mappings after half an hour (#450 #496). Fewer SIGSEGV round
+// trips too. The pages of the run count as written (state 2), as the faulting one: what lies over them (vertex buffers,
+// textures) is checked again at its next use. From Swap2-Native's fault_run (Banana Native 6624426f, MIT), as in
+// TOTKRecompAndroid 4fd9095.
+static uint64_t wt_frun = 256;  // (pages)
+static uint64_t wt_n_runs, wt_n_run_pages;  // (counted for the mappings log, plat_written_pages)
 static atomic_flag wt_spin = ATOMIC_FLAG_INIT;  // (taken in the signal handler too: no mutex)
 static bool wt_broken;  // (an mprotect failed - out of memory mappings: no new pages tracked)
 static void wt_lock(void) { while (atomic_flag_test_and_set_explicit(&wt_spin, memory_order_acquire)) {} }
@@ -425,7 +296,13 @@ void plat_write_tracking_enable(uint64_t lo, uint64_t hi) {
     if (!s) return;
     wt_lo = lo; wt_hi = hi;
     wt_state = s;
-    fprintf(stderr, "[android] page write tracking on %#llx-%#llx\n", (unsigned long long)lo, (unsigned long long)hi);
+    {  // (read here, not in the fault handler: getenv isn't signal-safe)
+        const char *e = getenv("LARECOMP_WT_FAULT_RUN_KB");
+        long kb = e ? atol(e) : 1024;
+        wt_frun = kb < 4 ? 1 : (uint64_t)kb >> 2;  // (at least the next page: a store across a boundary, wt_fault)
+    }
+    fprintf(stderr, "[android] page write tracking on %#llx-%#llx (a fault reopens up to %llu KB each way)\n",
+            (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)wt_frun << 2);
 }
 
 // (signal handler) a write to a page made read-only here: true when handled
@@ -458,6 +335,18 @@ static bool wt_fault(uint64_t a) {
     else if (wt_odd_addr == a && ++wt_odd_repeats > 8) { wt_unlock(); return false; }  // (a real fault)
     else if (wt_odd_addr != a) wt_odd_addr = a, wt_odd_repeats = 0;
     if (wt_state[p] != 1) wt_odd++;
+    if (wt_state[p] == 1) {  // (the run around it, one mprotect - above wt_frun)
+        uint64_t s = p, e = p + 1;  // (e: one past the run's last page; the faulting page always, the next while read-only)
+        while (s > 0 && p - s < wt_frun && wt_state[s - 1] == 1) s--;
+        while (e < np && e - p <= wt_frun && wt_state[e] == 1) e++;
+        for (uint64_t k = s; k < e; k++) wt_state[k] = 2;  // (state first, then the protection)
+        wt_n_runs++, wt_n_run_pages += e - s;
+        if (mprotect((void *)(uintptr_t)(wt_lo + (s << 12)), (size_t)(e - s) << 12, PROT_READ | PROT_WRITE))
+            ours = wt_reopen_all();  // (out of mappings, above; else it stays a fault)
+        else ours = true;
+        wt_unlock();
+        return ours;
+    }
     // (2: another thread's fault on it got there first - writable already. The next page too: a store across the
     // boundary may report its first byte, in the page before the protected one)
     // (the next page only while still read-only: a real fault on this one must not retry forever)
@@ -552,16 +441,21 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
                 len += snprintf(most + len, sizeof most - len, "%s%s %d", r ? ", " : "", top[best].name, top[best].n);
                 top[best].n = -top[best].n;
             }
-            fprintf(stderr, "[android] memory mappings: %d (the game's memory %d, the GPU driver's %d, other %d; most: %s)\n", n,
-                    in_window, gpu, n - in_window - gpu, most);
+            fprintf(stderr, "[android] memory mappings: %d (the game's memory %d, the GPU driver's %d, other %d; most: %s); "
+                    "write faults %llu, reopening %llu pages\n", n, in_window, gpu, n - in_window - gpu, most,
+                    (unsigned long long)wt_n_runs, (unsigned long long)wt_n_run_pages);
             {   // whose the mallocs are (#249: [anon:scudo:secondary] grew ~2000 every 5 minutes on a Mali)
                 extern int g_cmd_shadow_pages, g_cmd_host_chunks, vk_live_counts(char *out, int cap);
                 struct mallinfo mi = mallinfo();
-                char vk[256] = "";
+                char vk[768] = "";
                 vk_live_counts(vk, sizeof vk);
-                fprintf(stderr, "[android] malloc %zu MB in use (%zu MB mapped by large blocks); command shadow pages %d, host "
-                        "command chunks %d; %s\n", (size_t)mi.uordblks >> 20, (size_t)mi.hblkhd >> 20, g_cmd_shadow_pages,
-                        g_cmd_host_chunks, vk);
+                // (hblkhd: scudo's count can go below zero - frees of blocks mapped before it counted - and printed
+                // unsigned it read 17592186043780 MB, #258: a negative one is left out)
+                long long hb = (long long)mi.hblkhd;
+                char hbs[48] = "";
+                if (hb >= 0) snprintf(hbs, sizeof hbs, " (%lld MB mapped by large blocks)", hb >> 20);
+                fprintf(stderr, "[android] malloc %zu MB in use%s; command shadow pages %d, host command chunks %d; %s\n",
+                        (size_t)mi.uordblks >> 20, hbs, g_cmd_shadow_pages, g_cmd_host_chunks, vk);
             }
         }
     }
@@ -889,16 +783,18 @@ void plat_terminate(void) { _exit(0); }
 #include <jni.h>
 #include <stdatomic.h>
 
-// What the activity reports: thermal status every second, getThermalHeadroom(10s) at 10s minimum interval.
-// Samples published atomically (thermal+headroom pair) to avoid torn reads.
-// NaN headroom from Java is converted to -1 (unknown). Preemption handled by atomic update.
+// What the activity reports once a second (BOTWRecompAndroidActivity.reportDeviceStats: public Android APIs; apps can't read
+// the battery or most thermal sensors in /sys).
 static pthread_mutex_t g_ds_lock = PTHREAD_MUTEX_INITIALIZER;
 static PlatDeviceStats g_ds = {.batt_temp_c = -1, .batt_pct = -1, .thermal = -1, .headroom = -1, .plugged = -1};
-int g_android_pss_mb = -1;  // PSS from nativeMemoryPressure callback
-int g_android_api_level = 0;  // the Android API level (menu.mm: ADPF availability: 33+)
 
-// Cached headroom for framepace when JNI calls are less frequent than headroom updates
-static float g_cached_headroom = -1;
+JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeMemoryPressure(
+        JNIEnv *env, jclass cls, jint level, jlong available, jlong total, jlong threshold, jboolean low, jint pss) {
+    (void)env; (void)cls;
+    LOG("[android] memory pressure level %d: available %llu MB / %llu MB, low threshold %llu MB, low %d, process PSS %d MB\n",
+        level, (unsigned long long)available >> 20, (unsigned long long)total >> 20,
+        (unsigned long long)threshold >> 20, low != 0, pss / 1024);
+}
 
 JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeDeviceStats(JNIEnv *env, jclass cls, jfloat batt_temp_c,
                                                                             jfloat batt_pct, jfloat watts, jint thermal,
@@ -911,8 +807,6 @@ JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nati
     g_ds.thermal = thermal;
     g_ds.headroom = headroom;
     g_ds.plugged = plugged;
-    // Cache headroom for framepace (atomic under lock)
-    g_cached_headroom = headroom;
     pthread_mutex_unlock(&g_ds_lock);
     extern void framepace_thermal_sample(int thermal, float headroom);  // (hle/framepace.c: 30 fps while too hot)
     framepace_thermal_sample(thermal, headroom);
@@ -933,49 +827,6 @@ JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nati
     }
 }
 
-JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeMemoryPressure(
-        JNIEnv *env, jclass cls, jint level, jlong available, jlong total, jlong threshold, jboolean low, jint pss) {
-    (void)env; (void)cls;
-    g_android_pss_mb = pss / 1024;
-    LOG("[android] memory pressure level %d: available %llu MB / %llu MB, low threshold %llu MB, low %d, process PSS %d MB\n",
-        level, (unsigned long long)available >> 20, (unsigned long long)total >> 20,
-        (unsigned long long)threshold >> 20, low != 0, g_android_pss_mb);
-}
-
-JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeSavePipelineCache(
-        JNIEnv *env, jclass cls) {
-    (void)env; (void)cls;
-    // Non-blocking request: safe even if device not yet created (early pause)
-    // The save will be performed by the periodic thread or on next opportunity
-    extern void vk_pipeline_cache_request_save(void);
-    vk_pipeline_cache_request_save();
-}
-
-// Write the GPU metrics report (report.json) to the picked folder (same as log).
-// Called from C code (benchmark.c) when LARECOMP_GPU_METRICS=1.
-JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeWriteReport(
-        JNIEnv *env, jclass cls, jstring json) {
-    jclass activity = (*env)->FindClass(env, "com/botwrecompandroid/BOTWRecompAndroidActivity");
-    if (!activity) return;
-    jmethodID m = (*env)->GetStaticMethodID(env, activity, "writeReport", "(Ljava/lang/String;)I");
-    if (!m) return;
-    const char *cjson = (*env)->GetStringUTFChars(env, json, NULL);
-    if (!cjson) return;
-    jstring jjson = (*env)->NewStringUTF(env, cjson);
-    (*env)->CallStaticIntMethod(env, activity, m, jjson);
-    (*env)->ReleaseStringUTFChars(env, json, cjson);
-}
-
-// Called from Java onPause to write GPU metrics report on clean shutdown.
-JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeWriteGpuReport(
-        JNIEnv *env, jclass cls) {
-    (void)env; (void)cls;
-    extern void gpu_metrics_write_report(void);
-    gpu_metrics_write_report();
-    extern void android_stop_gpu_report_writer(void);
-    android_stop_gpu_report_writer();
-}
-
 static uint64_t read_u64(const char *path) {
     char buf[64] = {0};
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -989,11 +840,6 @@ static uint64_t read_u64(const char *path) {
 static char g_policy[8][96];
 static int g_npolicy = -1;
 static char g_tzone[96];  // a readable SoC / CPU temperature (most aren't readable by apps)
-// Mali GPU paths (for Mali-G720 etc.): utilization and frequency
-static char g_mali_util_path[96];
-static char g_mali_freq_path[96];
-static char g_mali_max_freq_path[96];
-static int g_mali_found = -1;  // -1 = not checked, 0 = not found, 1 = found
 
 static void find_sources(void) {
     if (g_npolicy >= 0) return;
@@ -1025,42 +871,6 @@ static void find_sources(void) {
         if (!v || v > 200000) continue;
         int score = strstr(type, "cpu") ? 3 : strstr(type, "soc") || strstr(type, "aoss") ? 2 : 1;
         if (score > best) { best = score; snprintf(g_tzone, sizeof g_tzone, "%s", path); }
-    }
-    // Mali GPU paths (for Mali-G720 etc.): check common locations
-    if (g_mali_found < 0) {
-        g_mali_found = 0;
-        // Common Mali GPU utilization paths
-        const char *util_paths[] = {
-            "/sys/class/misc/mali0/device/gpu_utilization",
-            "/sys/class/misc/mali0/gpu_utilization",
-            "/sys/class/devfreq/mali0/gpu_utilization",
-            "/sys/class/gpu/mali0/gpu_utilization",
-        };
-        const char *freq_paths[] = {
-            "/sys/class/misc/mali0/device/gpu_freq",
-            "/sys/class/misc/mali0/gpu_freq",
-            "/sys/class/devfreq/mali0/cur_freq",
-            "/sys/class/gpu/mali0/gpu_freq",
-        };
-        const char *max_freq_paths[] = {
-            "/sys/class/misc/mali0/device/max_gpu_freq",
-            "/sys/class/misc/mali0/max_gpu_freq",
-            "/sys/class/devfreq/mali0/max_freq",
-            "/sys/class/gpu/mali0/max_gpu_freq",
-        };
-        for (int i = 0; i < 4 && !g_mali_found; i++) {
-            if (read_u64(util_paths[i]) >= 0) {  // path exists and readable
-                snprintf(g_mali_util_path, sizeof g_mali_util_path, "%s", util_paths[i]);
-                snprintf(g_mali_freq_path, sizeof g_mali_freq_path, "%s", freq_paths[i]);
-                snprintf(g_mali_max_freq_path, sizeof g_mali_max_freq_path, "%s", max_freq_paths[i]);
-                g_mali_found = 1;
-                fprintf(stderr, "[perf] Mali GPU found: util=%s, freq=%s, max_freq=%s\n",
-                        g_mali_util_path, g_mali_freq_path, g_mali_max_freq_path);
-            }
-        }
-        if (!g_mali_found) {
-            fprintf(stderr, "[perf] Mali GPU not found (no readable utilization/freq paths)\n");
-        }
     }
     fprintf(stderr, "[perf] %d CPU clusters, temperature from %s\n", g_npolicy, g_tzone[0] ? g_tzone : "(none readable)");
 }
@@ -1102,18 +912,6 @@ void plat_device_stats(PlatDeviceStats *out) {
         char line[256];
         while (fgets(line, sizeof line, f)) if (!strncmp(line, "MemAvailable:", 13)) out->avail_mb = (uint32_t)(atoll(line + 13) / 1024);
         fclose(f);
-    }
-    // Mali GPU stats (utilization and frequency)
-    out->gpu_util_pct = -1;
-    out->gpu_freq_mhz = -1;
-    out->gpu_max_mhz = -1;
-    if (g_mali_found == 1) {
-        uint64_t util = read_u64(g_mali_util_path);
-        if (util > 0) out->gpu_util_pct = (int)util;  // percentage
-        uint64_t freq = read_u64(g_mali_freq_path);
-        if (freq > 0) out->gpu_freq_mhz = (int)(freq / 1000);  // convert Hz to MHz
-        uint64_t max_freq = read_u64(g_mali_max_freq_path);
-        if (max_freq > 0) out->gpu_max_mhz = (int)(max_freq / 1000);  // convert Hz to MHz
     }
 }
 
@@ -1261,19 +1059,6 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     static AWorkDuration *wd;
     if (loaded < 0 || state[slot] < 0) return;
     if (!loaded) {
-        // Check settings: adpf_mode = -1 (auto), 0 (off), 1 (on)
-        // -1 auto: on for API 33+, off below
-        int adpf_setting = g_settings.adpf_mode;
-        int api_level = 0;
-        char api_prop[PROP_VALUE_MAX] = "";
-        if (__system_property_get("ro.build.version.sdk", api_prop) > 0) {
-            api_level = atoi(api_prop);
-        }
-        g_android_api_level = api_level;   // (menu.mm: ADPF availability: on for API 33+)
-        if (adpf_setting == 0 || (adpf_setting == -1 && api_level < 33)) {
-            loaded = -2;
-            return;
-        }
         if (getenv("LARECOMP_NO_ADPF")) { loaded = -2; return; }
         loaded = -1;
         void *lib = dlopen("libandroid.so", RTLD_NOW);
@@ -1294,6 +1079,11 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         report2 = (int (*)(APerformanceHintSession *, AWorkDuration *))dlsym(lib, "APerformanceHint_reportActualWorkDuration2");
         if (wd_create && wd_start && wd_total && wd_cpu && wd_gpu && report2) wd = wd_create();
         LOG("[android] performance hints with the GPU's time: %s\n", wd ? "yes" : "no (API < 35)");
+        {   // (whether the GPU's clock can be read, logged once: below)
+            void plat_gpu_clock_mhz(int *now_mhz, int *cap_mhz);
+            int g, cap;
+            plat_gpu_clock_mhz(&g, &cap);
+        }
         loaded = 1;
     }
     if (s_split < 0) s_split = getenv("LARECOMP_ADPF_SPLIT") != NULL;
@@ -1330,9 +1120,15 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     APerformanceHintManager *m = get_manager();
     if (!m) return;
 
+    // A session the system won't create isn't asked for again each frame: every try is a Binder call, and Android 12
+    // closed the app for "Too many Binders sent to SYSTEM" after 3-4 minutes - 4625 createHintSession calls in its bug
+    // report (#544, Adreno 660). 10 s between tries, none after the third failure.
+    static uint64_t create_retry_ns;
+    static int create_fails;
     if (!s_split) {
         // --- Single session mode (both threads in session[0]) ---
         if (!session[0]) {
+            if (create_fails >= 3 || plat_now_ns() < create_retry_ns) return;
             if (slot == 0) pin_to_fastest_cores();
             int32_t tids[2];
             int ntids = 0;
@@ -1344,10 +1140,14 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                     s_session_threads = ntids;
                     target[0] = target_ns;
                     state[0] = 1;
+                    create_fails = 0;
                     LOG("[android] performance hint single session (%d thread%s): on\n", ntids, ntids > 1 ? "s" : "");
                 } else {
                     s_errors++;
                     s_last_error = errno;
+                    create_retry_ns = plat_now_ns() + 10000000000ull;
+                    LOG("[android] performance hint session not created (error %d)%s\n", errno,
+                        ++create_fails >= 3 ? ": not asked for again" : ": again in 10 s");
                 }
             }
         } else if (s_session_threads < 2 && s_presenting_tid > 0 && s_render_tid > 0) {
@@ -1366,9 +1166,11 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                     s_session_threads = 2;
                     s_recreated++;
                     LOG("[android] performance hint session recreated with 2 threads: on\n");
-                } else {
+                } else {  // (the old one closed: the branch above asks again, with its waits)
                     s_errors++;
                     s_last_error = errno;
+                    create_retry_ns = plat_now_ns() + 10000000000ull;
+                    ++create_fails;
                 }
             }
         }
@@ -1453,6 +1255,38 @@ void plat_frame_work_gpu(uint64_t cpu_ns, uint64_t gpu_ns, uint64_t target_ns, u
 }
 void plat_render_work(uint64_t work_ns, uint64_t target_ns) { adpf_work(1, work_ns, target_ns, 0, 0); }
 
+// The GPU's clock now and the system's cap on it, MHz, from the kernel (Adreno: kgsl-3d0 gpuclk and max_gpuclk, in Hz),
+// for the log - where the frame rate drops to 20 fps and the tries at 30 fail, whether the clock sat low (#557, #367;
+// Swap2-Native saw an Adreno 830's cap walked down by the system after a menu). -1 each when the system doesn't let
+// the app read them (adb's shell can't on the POCO F7 Ultra); the first call logs which.
+static int gpu_clock_file(const char *name) {
+    char p[96];
+    snprintf(p, sizeof p, "/sys/class/kgsl/kgsl-3d0/%s", name);
+    return open(p, O_RDONLY | O_CLOEXEC);
+}
+static int gpu_clock_read(int fd) {
+    char b[32];
+    ssize_t n = fd >= 0 ? pread(fd, b, sizeof b - 1, 0) : -1;
+    if (n <= 0) return -1;
+    b[n] = 0;
+    long long hz = atoll(b);
+    return hz > 1000000 ? (int)(hz / 1000000) : hz > 0 ? (int)hz : -1;  // (Hz; some kernels say MHz)
+}
+void plat_gpu_clock_mhz(int *now_mhz, int *cap_mhz) {
+    static int fd_now = -2, fd_cap = -2;
+    if (fd_now == -2) {
+        fd_now = gpu_clock_file("gpuclk");
+        int e1 = fd_now < 0 ? errno : 0;
+        fd_cap = gpu_clock_file("max_gpuclk");
+        int a = gpu_clock_read(fd_now), c = gpu_clock_read(fd_cap);
+        LOG("[android] GPU clock: %s%s\n", a > 0 ? "readable" : "not readable",
+            a > 0 ? "" : e1 == EACCES ? " (permission denied)" : e1 ? " (no kgsl-3d0)" : "");
+        if (a > 0) LOG("[android] GPU clock now %d MHz, cap %d MHz\n", a, c);
+    }
+    *now_mhz = gpu_clock_read(fd_now);
+    *cap_mhz = gpu_clock_read(fd_cap);
+}
+
 void plat_adpf_stats(PlatAdpfStats *out) {
     if (!out) return;
     pthread_mutex_lock(&adpf_lock);
@@ -1470,81 +1304,4 @@ void plat_adpf_stats(PlatAdpfStats *out) {
     out->game_cpu = s_game_cpu;
     out->render_cpu = s_render_cpu;
     pthread_mutex_unlock(&adpf_lock);
-}
-
-// Total system RAM in MB (reads /proc/meminfo once, caches result)
-uint32_t platform_total_ram_mb(void) {
-    static int cached_mb = -1;
-    if (cached_mb >= 0) return (uint32_t)cached_mb;
-    FILE *f = fopen("/proc/meminfo", "r");
-    if (!f) return 0;
-    char line[256];
-    while (fgets(line, sizeof line, f)) {
-        if (strncmp(line, "MemTotal:", 9) == 0) {
-            unsigned long kb = 0;
-            sscanf(line + 9, "%lu", &kb);
-            cached_mb = (int)((kb + 1024 - 1) / 1024);  // KB to MB, rounded up
-            break;
-        }
-    }
-    fclose(f);
-    if (cached_mb < 0) cached_mb = 0;
-    return (uint32_t)cached_mb;
-}
-
-// ---- Sustained Performance Mode JNI bridge (API 24+)
-static pthread_mutex_t adpf_sustained_lock = PTHREAD_MUTEX_INITIALIZER;
-static jobject adpf_activity_ref = NULL;  // global ref to BOTWRecompAndroidActivity
-static jmethodID adpf_set_sustained_perf = NULL;
-
-// Called from native to set Sustained Performance Mode
-void plat_sustained_perf_mode(bool on) {
-    if (!adpf_set_sustained_perf) {
-        // Initialize on first call
-        JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
-        jobject act = (jobject)SDL_GetAndroidActivity();
-        if (!env || !act) return;
-        pthread_mutex_lock(&adpf_sustained_lock);
-        if (!adpf_set_sustained_perf) {
-            jclass cls = (*env)->GetObjectClass(env, act);
-            if (!cls) { pthread_mutex_unlock(&adpf_sustained_lock); return; }
-            adpf_set_sustained_perf = (*env)->GetMethodID(env, cls, "setSustainedPerformanceMode", "(Z)V");
-            if (adpf_set_sustained_perf) {
-                adpf_activity_ref = (*env)->NewGlobalRef(env, act);
-            }
-            (*env)->DeleteLocalRef(env, cls);
-        }
-        pthread_mutex_unlock(&adpf_sustained_lock);
-        // Release local ref to activity from SDL_GetAndroidActivity
-        (*env)->DeleteLocalRef(env, act);
-    }
-    if (!adpf_set_sustained_perf) return;
-    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
-    if (!env || !adpf_activity_ref) return;
-    
-    // Java side (setSustainedPerformanceMode) already runs on UI thread via runOnUiThread
-    (*env)->CallVoidMethod(env, adpf_activity_ref, adpf_set_sustained_perf, on ? JNI_TRUE : JNI_FALSE);
-    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-}
-
-// Cleanup
-void plat_adpf_sustained_cleanup(void) {
-    pthread_mutex_lock(&adpf_sustained_lock);
-    if (adpf_activity_ref) {
-        JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
-        if (env) {
-            (*env)->DeleteGlobalRef(env, adpf_activity_ref);
-        }
-        adpf_activity_ref = NULL;
-    }
-    adpf_set_sustained_perf = NULL;
-    pthread_mutex_unlock(&adpf_sustained_lock);
-}
-
-// Get current thermal headroom (PowerManager.getThermalHeadroom, 1.0 = throttling begins, -1 = unknown)
-float plat_thermal_headroom(void) {
-    pthread_mutex_lock(&g_ds_lock);
-    float h = g_ds.headroom;
-    pthread_mutex_unlock(&g_ds_lock);
-    return h;
 }

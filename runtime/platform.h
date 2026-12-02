@@ -85,10 +85,6 @@ typedef struct {
     int thermal;                   // PowerManager thermal status: 0 none ... 6 shutdown
     float headroom;                // PowerManager thermal headroom (1.0 = throttling begins)
     int plugged;                   // BatteryManager's EXTRA_PLUGGED: 0 on battery, else the charger's kind
-    // Mali GPU stats (Mali-G720 etc.): -1 if not available
-    int gpu_util_pct;              // GPU utilization percentage (0-100)
-    int gpu_freq_mhz;              // current GPU frequency in MHz
-    int gpu_max_mhz;               // maximum GPU frequency in MHz
 } PlatDeviceStats;
 void plat_device_stats(PlatDeviceStats *out);
 // ADPF: the calling thread's work for a frame (busy, ns) and its target (the frame time it must fit)
@@ -113,12 +109,6 @@ void plat_adpf_stats(PlatAdpfStats *out);
 // A new thread back on every core: threads inherit the creating thread's affinity, and the presenting thread is
 // pinned to the fastest cores (platform/android.c)
 void plat_thread_unpin(void);
-// Total system RAM in MB (reads /proc/meminfo once, caches result)
-uint32_t platform_total_ram_mb(void);
-// Set Sustained Performance Mode (Window.setSustainedPerformanceMode, API 24+)
-void plat_sustained_perf_mode(bool on);
-// Get current thermal headroom (PowerManager.getThermalHeadroom, 1.0 = throttling begins, -1 = unknown)
-float plat_thermal_headroom(void);
 #endif
 #endif
 

@@ -6,8 +6,7 @@ enum { OVERLAY_FPS = 1, OVERLAY_THROTTLE = 2, OVERLAY_GPU = 4, OVERLAY_CPU = 8, 
 #include <stdbool.h>
 
 enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
-enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12,
-       RES_THERMAL_DYNAMIC = 13 };
+enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12 };
 // (11 was 67% of the display: larecomp.ini "67%" now loads as RES_Q75)
 enum { OUT_AUTO = -1 };  // (Settings.out_lines)
 enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /* AMD FSR 1 */,
@@ -25,8 +24,11 @@ enum { LANG_AUTO = 0, N_LANGUAGES = 15 };
 extern const char *const g_language_codes[N_LANGUAGES];  // what the game is told: "ja", "en-US", "es", ...
 extern const char *const g_language_names[N_LANGUAGES];  // for the menu ("Auto", "Japanese", ..., "Spanish")
 
+enum { PAD_GYRO_AXES_REV = 2 };
+
 typedef struct {
     int aspect;          // ASPECT_*: unlocked = fill the window (wider/taller views), original = 16:9 with bars
+    bool center_world_map;  // use the original map proportions on narrow landscape screens in Unlocked mode
     bool fullscreen;
     int res_mode;        // RES_MATCH, 1..4 (N x the Switch's 1080p), RES_DYNAMIC, RES_Q75/50/25 (share of the display)
     int upscaler;        // UPSCALE_*: how a lower internal resolution reaches the window (MetalFX: macOS, FSR 1: Windows)
@@ -34,15 +36,17 @@ typedef struct {
                          // screen at the end (0: the screen's own; 1080 / 900 / 720; OUT_AUTO: 1080 on taller
                          // screens, Android's default) - nvn/output_scale.c
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
+    bool shadows;        // the game's shadows drawn (off: their draws skipped - a flatter picture, a little less GPU
+                         // work; vulkan/exec.c)
     float volume;        // master volume, 1 = 100%
     bool reverb;         // room reverb effect
     bool movie_audio;
     bool show_fps;
-    bool shader_parallel;  // (experimental: the fragment stage's SPIR-V compiles on its own thread while the vertex stage's
-                            // compiles here - LARECOMP_SHADER_PARALLEL=<n>, env; Mali: on by default - vulkan/exec.c)
-    int shader_threads;    // Shader compiler worker threads: 0 = automatic (clamp(cores-4, 2, 4)), 1..6 = fixed; overrides LARECOMP_SHADER_WORKERS
     bool motion;          // the phone's (or a controller's) gyroscope as the controller's motion sensor (hle/motion.c)
     int motion_source;    // whose: 0 automatic (a controller's once its gyroscope is alive), 1 the phone's, 2 a controller's
+    int pad_gyro_axes;    // a controller's gyroscope axis order: 0 as reported, 1 y,x,z, 2 z,y,x, 3 x,z,y (hle/motion.c, #511)
+    int pad_gyro_axes_rev; // 2: post-Nintendo-Android normalization (untagged non-zero swaps from 0.4.12 migrate to 0)
+    bool lsfg; int lsfg_mult, lsfg_flow;  // frame generation (vulkan/lsfg): on, frames per game frame 2..4, motion resolution % (0: the game's)
     bool motion_flat;     // the phone's sensors as the Switch's screen in handheld mode, not a flat controller (hle/motion.c)
 #ifdef __ANDROID__
     bool touch_controls;  // on-screen controls while no controller is connected (ui/touch_controls.mm)
@@ -54,74 +58,42 @@ typedef struct {
     int fps_mode;         // 0: the game's own choice (30 / 60, the frame pacer), 1: 30 fps, 2: 60 fps, 3: 20 fps, 4: 45 fps
                           // (what runs: fps_mode_now - 30 while the phone overheats, thermal_cap)
     bool thermal_cap;     // Android: 60 (or 40 / 45) fps drop to 30 while Android says the phone is too hot (hle/framepace.c)
-    bool framegen;        // Android: the frame generation (Video > Frame generation, vulkan/framegen.c): the frames the
-                          // player sees are generated between two real ones - the real frames keep the rate they have, the
-                          // generated ones are the ones doubled (off: the frames are the real ones, the chosen rate)
     bool shader_int32;    // shader address math in 32-bit words even where the driver offers 64-bit (vulkan/exec.c)
     bool native_code;     // Android: the game's own code on the CPU, no build of it (runtime/native.c); off by default
+    bool pipe_prewarm;    // Android: recorded graphics pipelines built while a save loads (vulkan/exec.c; experimental, off by default)
+    bool core_turns;      // Android: the threads of each core take turns, not only core 0's (kernel.c core0_init: mask 7,
+                          // as LARECOMP_CORE_LOCKS=7, which overrides it; #401; experimental, off by default)
     bool files_in_place;  // Android: a setup reads the picked romfs/ where it is, no copy (services/fs.c); off by default
     bool sync_lag;        // Android: the game's next frame overlaps the GPU's last (nvn/objects.c nvnSyncWait); on by default
     int low_ram;          // RAM saving (vulkan/exec.c vk_low_ram): -1 automatic (devices up to 4 GB), 1 on, 0 off; read once,
                           // as the app starts
-    int vibration;        // a controller's rumble from the game's vibration (hle/input.c), % (0: off; 100 by default)
-    bool vibration_phone; // the phone's own motor where no controller has one (hle/input.c; off by default)
-    bool prewarm;         // Shader pipeline warm-up at start (Video > Warm up shaders at start); on by default
-    // Thermal dynamic resolution (Video > Auto thermique): reduces the render scale when the phone overheats.
-    // Reads PowerManager.getThermalHeadroom() and GPU frame time. If headroom > 0.85 or GPU time exceeds target
-    // for 3 consecutive frames, lowers scale by 5% steps (min 70%). Slowly raises back when stable.
-    // Auto/Off in the menu; does nothing when off.
-    bool thermal_dyn_res;
-    int mali_host_import;  // Mali: allow guest heap import via VK_EXT_external_memory_host; -1 auto (on for Mali gen>=710, driver<r54, RAM>=11GB), 0 off, 1 on
-    bool vrs_mali;       // Mali-G720 / Immortalis Gen4: VK_KHR_fragment_shading_rate reduced fragment shading rate (2x2) on the post
-                         // passes (Video > VRS Mali-G720; vulkan/exec.c post_pass) - off: the full-rate passes. On with the driver.
-    // AFBC (Arm Frame Buffer Compression) is driver-managed; no app-level "advanced" toggle.
-    // Keep render target format override: user choice of format is respected over driver defaults.
-    int thermal_perf;    // Dimensity: the thermal performance mode - 0 Auto (the thermal cap: 30 fps while hot), 1 Performance (the
-                         // mode holds the chosen rate while hot), 2 Balanced (the drop from the thermal status only, not the
-                         // headroom forecast).
-    // turbo_mali removed: unproven overclock/thermal promises; Mali-G720 optimizations are in mem_strategy, VRS, async shaders.
-    bool async_shader_compile;  // Async shader compilation: compiles shaders on background threads while game runs,
-                                // reduces stutter on first use. Persisted. On by default on Mali-G720.
-    // ASTC hardware acceleration split: LDR (standard) and HDR (requires VK_EXT_texture_compression_astc_hdr).
-    // LDR is widely supported; HDR only on Mali-G720+ with the extension.
-    bool astc_ldr_hw_accel;   // ASTC LDR hardware decompression (native GPU path). Persisted.
-    bool astc_hdr_hw_accel;   // ASTC HDR hardware decompression (requires VK_EXT_texture_compression_astc_hdr + Mali-G720+). Persisted.
-    // Mali GPU preset (Video > GPU Mali > Preset): 0 = Custom (user-modified), 1 = Performance, 2 = Balanced, 3 = Quality.
-    // Each preset sets vrs_mali, max_gpu_mem_mb, shader_parallel, res_mode, fps_mode, async_shader_compile, astc_ldr_hw_accel.
-    // Selecting a preset applies those values; changing any preset-controlled setting switches to Custom (0).
-    int mali_preset;
-    // Android Dynamic Performance Framework (ADPF, API 33+): hint the OS about frame workload for thermal / power management.
-    // -1 = Auto (on for API 33+, off below), 0 = off, 1 = on. Requires a frame-time JNI callback each frame.
-    int adpf_mode;
-    // Sustained Performance Mode (API 24+): tells Android the app wants predictable, sustained performance.
-    // Only effective when the window is focused; the OS may grant it (Window.setSustainedPerformanceMode).
-    bool sustained_perf;
-    // Vulkan pipeline cache (shader cache): persistently stores compiled pipelines to speed up subsequent runs.
-    // Loaded from <data root>/pipeline_cache.bin at startup (validates vendorID, deviceID, pipelineCacheUUID).
-    // Saved on app pause and every 5 minutes. Off: no cache file used, pipelines compiled cold.
-    bool shader_cache;
     // Driver compatibility (the start screen's Settings > Prelaunch, ui/launcher.mm; from LASRecompAndroid), for GPUs
     // where a Turnip path draws wrong: read when the game starts (gpu_heap, inplace_reads) or when the app starts
     // (turnip_lrz, log_file). -1 Automatic: on for the Adreno 8xx GPUs these paths were made on, off elsewhere
     // (vulkan/device.c vk_adreno_8xx); 1 on, 0 off.
     int gpu_heap;         // Turnip: the game's memory mapped as GPU memory (vulkan/exec.c vk_heap_place); off: CPU copies
                           // (its Automatic: on for any Turnip that can place it - vulkan/device.c vk_turnip_heap_on)
-    int inplace_reads;    // Turnip: draws sample targets they write as they are (vulkan/exec.c resolve_feedback); off: copies
+    int inplace_reads;    // Turnip (Automatic on 8xx) and Mali (Automatic on, #549): draws sample targets they write as they are (vulkan/exec.c resolve_feedback); off: copies
     int turnip_lrz;       // Turnip's low-resolution Z; off: TU_DEBUG=nolrz before the driver loads (vulkan/device.c)
+    int present_fifo;     // the swapchain's present mode: 1 FIFO (each image waits for the screen), 0 MAILBOX; -1
+                          // Automatic: FIFO on Adreno 7xx (#367: the picture froze with MAILBOX while the game ran on),
+                          // MAILBOX elsewhere (vulkan/device.c present_mode; LARECOMP_VK_PRESENT over it)
+    int depth16;          // the game's 16-bit depth (NVN D16: its shadow maps) as: 0 D16, 1 D32, 2 D24; -1 Automatic (D32 on
+                          // Huawei Maleoon, whose driver rejected D16 views - #301 - else D16). Read when the game starts;
+                          // LARECOMP_DEPTH16=d16/d32/d24 over it (vulkan/textures.c depth16)
+    int dyn_render;       // Vulkan dynamic rendering: 1 on, 0 classic VkRenderPass, -1 Automatic (off on ARM Mali r49+,
+                          // on elsewhere: vulkan/device.c); LARECOMP_NO_DYNAMIC_RENDERING over it; restart to apply
     bool log_file;        // the log in a file as well (platform/android.c), to send with a report
     char gpu_model[64];   // the GPU of the last start ("Adreno (TM) 830v1"): turnip_lrz's Automatic, before the driver
     bool heap_file;       // the game's memory as GPU memory through an exported file mapped at its address, where the driver
                           // can't place it (Mali, Xclipse; experimental): vulkan/exec.c vk_heap_place, at the game's start
     char driver_env[256]; // the driver's own switches, NAME=value separated by spaces (Turnip's FD_DEV_FEATURES, TU_DEBUG;
                           // #227): set when the app starts, before the driver loads (vulkan/device.c)
-    int max_gpu_mem_mb;   // VRAM budget for textures+ring+buffer cache: -1 = Auto (Mali: ~35% of total RAM, min(35%, 3584 MB on
-                          // Mali-G720 with >= 10.5 GB); 0 = no limit; >0 = a fixed budget in MB. When exceeded,
-                          // least-recently-used non-render-target textures are evicted (vulkan/textures.c). Read once at start.
 #define TOUCH_NCTL 19  // (ui/touch_controls.mm: LAS's 12, then the right stick, L3 / R3 and the d-pad)
     float touch_pos[TOUCH_NCTL][2];  // each on-screen control's place, a share of the screen (negative: default)
     // The icon layout (ui/touch_controls.mm), in the world only - the classic one above stays in the game's menus:
     // touch_scheme 1 (0: the classic one everywhere), its controls' places of their own
-#define TOUCH_NCTL2 24
+#define TOUCH_NCTL2 25
     int touch_scheme;
     float touch_pos2[TOUCH_NCTL2][2];
     float touch_size[TOUCH_NCTL], touch_size2[TOUCH_NCTL2];  // each control's own size (times touch_scale; 0: 1)
@@ -134,13 +106,21 @@ typedef struct {
     // area a whole half of the screen
     bool touch_drag_camera, touch_sticks_hidden, touch_half_areas;
     float touch_drag_sens;
+    // The direct camera (hle/touch_cam.c): a drag turns the camera by its travel instead of tilting the stick, at
+    // touch_cam_sens (1: half the screen's width is half a turn), the pitch at touch_cam_sens_y of that,
+    // and touch_cam_aim of both while aiming (the bow, a throw, the scope)
+    bool touch_cam_direct;
+    float touch_cam_sens, touch_cam_sens_y, touch_cam_aim;
     float stick_deadzone;  // a controller's sticks: a round dead zone (share of the travel, 0-0.4), rescaled past it
                            // (hle/input.c): worn sticks that drift. 0: the game's own only
+    int vibration;         // a controller's rumble from the game's vibration (hle/input.c), % (0: off; 100 by default)
+    bool vibration_phone;  // the phone's own motor where no controller has one (hle/input.c; off by default)
 #endif
     int language;        // LANG_AUTO or an index into g_language_codes: the game's text language
     bool aspect_asked;   // the start screen's one-time "authentic 16:9 or unlocked?" question was answered
     bool menu_tip_seen;  // the start screen's one-time "how to open the menu" note was shown (first PLAY ever)
     char mods_off[512];  // game mods turned off (runtime/mods.c: their folder names, separated by '|')
+    char mods_code[512];  // game mods whose own modules (exefs/subsdkN) are loaded (runtime/mods.c; the same way)
 } Settings;
 
 extern Settings g_settings;
@@ -149,9 +129,10 @@ extern Settings g_settings;
 // 60 or 40 / 45 fps mode down. What the pacer, the swap interval and the resolution go by; the menus show the setting.
 int fps_mode_now(void);
 void framepace_thermal_sample(int thermal, float headroom);  // (once a second, from the activity: platform/android.c)
-
 void settings_load(void);
 void settings_save(void);
+bool settings_migrate_pad_gyro_axes(int *out_prev);
+void settings_set_pad_gyro_axes(int val);
 // The menu's RESTORE DEFAULTS: the Video and Audio options back to the defaults (the language, the controls, the touch
 // layout, mods and the one-time questions stay)
 void settings_reset_defaults(void);

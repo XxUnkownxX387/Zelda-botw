@@ -55,17 +55,11 @@ import java.util.zip.ZipInputStream;
 
 public class BOTWRecompAndroidActivity extends SDLActivity {
     private static final String TAG = "BOTWRecompAndroid";
+    private static String bootState;
+    private static native void nativeMemoryPressure(int level, long available, long total, long threshold, boolean low, int pss);
 
     private final Handler stats = new Handler(Looper.getMainLooper());
-    // Thermal status polled every second; getThermalHeadroom(10s) polled at 10s minimum interval.
-// Samples published atomically to avoid torn reads (thermal+headroom pair).
-private final Object thermalLock = new Object();
-private int lastThermal = -1;
-private float lastHeadroom = -1;
-private long lastHeadroomQueryNs = 0;
-private static final long HEADROOM_MIN_INTERVAL_NS = 10_000_000_000L;  // 10s
-
-private final Runnable report = new Runnable() {
+    private final Runnable report = new Runnable() {
         @Override
         public void run() {
             reportDeviceStats();
@@ -74,12 +68,9 @@ private final Runnable report = new Runnable() {
     };
 
     private static native void nativeDeviceStats(float battTempC, float battPct, float watts, int thermal, float headroom, int plugged);
-    // Pipeline cache: save on pause
-    private static native void nativeSavePipelineCache();
-    private static native void nativeWriteGpuReport();
-    private static native void nativeWriteGpuReportToFd(int fd);
     // the start screen (runtime/ui/launcher.mm)
     private static native int nativeGameVersion(byte[] head);
+    private static native void nativeImportSearched(int folders);  // (the search's folders so far, every 10: #373)
     private static native void nativeImportLooking();  // (the picked folder is being searched: busy, and said so)
     private static native String nativeImportBegin(String name, int version);
     private static native void nativeImportProgress(long done, long total);
@@ -97,7 +88,8 @@ private final Runnable report = new Runnable() {
     private static native void nativeSaveDone(int result, String detail);
     private static final int REQ_GAME = 0x4c41, REQ_DRIVER = 0x4c42, REQ_MOD = 0x4c46, REQ_LOG = 0x4c47,
             REQ_DRIVER_RECOVER = 0x4c48, REQ_SAVE_IN = 0x4c49, REQ_SAVE_OUT = 0x4c4a, REQ_SAVE_IN_TREE = 0x4c4c,
-            REQ_DLC = 0x4c4d;
+            REQ_DLC = 0x4c4d, REQ_LSFG = 0x4c4e;
+    private static native void nativeLsfgImported(int result, String detail);  // (0 imported, 1 cancelled, 2 failed)
     private native String nativeBuildDlc(String[] paths, long[] sizes);
     private static native void nativeDlcDone(int result, String detail);
     private static BOTWRecompAndroidActivity self;
@@ -117,7 +109,9 @@ private final Runnable report = new Runnable() {
             copyIfChanged(new File(games, "botwgame.so"), new File(res, "botwgame.so"));
             copyIfChanged(new File(games, "botwgame.so.id"), new File(res, "botwgame.so.id"));
             setenv("LARECOMP_NATIVE_LIB_DIR", getApplicationInfo().nativeLibraryDir);
+            setenv("LARECOMP_APP", appLine());
             setenv("LARECOMP_LAST_EXIT", lastExit());
+            setenv("LARECOMP_BOOT_STATE", bootState());
             File gen = new File(getFilesDir(), "gen");
             unpackGen(gen);
             setenv("LARECOMP_GEN_DIR", gen.getAbsolutePath());
@@ -176,40 +170,7 @@ private final Runnable report = new Runnable() {
     protected void onPause() {
         stats.removeCallbacks(report);
         if (watchMap != null) watchMap.pause();
-        nativeSavePipelineCache();  // save Vulkan pipeline cache
-        nativeWriteGpuReport();     // write GPU metrics report
         super.onPause();
-    }
-
-    // Sustained Performance Mode (API 24+)
-    // Helper: check if sustained performance mode is supported (via PowerManager, API 24+)
-    private boolean isSustainedPerfSupported() {
-        try {
-            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-            if (pm == null) return false;
-            // isSustainedPerformanceModeSupported() added in API 24
-            return pm.isSustainedPerformanceModeSupported();
-        } catch (Throwable t) {
-            Log.w(TAG, "isSustainedPerfSupported: " + t);
-            return false;
-        }
-    }
-
-    // Called from native when sustained_perf setting changes
-    public void setSustainedPerformanceMode(boolean on) {
-        if (android.os.Build.VERSION.SDK_INT < 24) return;
-        runOnUiThread(() -> {
-            try {
-                if (!isSustainedPerfSupported()) {
-                    Log.i(TAG, "setSustainedPerformanceMode: not supported on this device");
-                    return;
-                }
-                getWindow().setSustainedPerformanceMode(on);
-                Log.i(TAG, "setSustainedPerformanceMode: " + on + " (supported=" + isSustainedPerfSupported() + ")");
-            } catch (Throwable t) {
-                Log.w(TAG, "setSustainedPerformanceMode: " + t);
-            }
-        });
     }
 
     // Battery temperature, charge and power draw, and Android's thermal state (runtime/platform/android.c).
@@ -231,21 +192,7 @@ private final Runnable report = new Runnable() {
             }
             PowerManager pm = getSystemService(PowerManager.class);
             int thermal = pm != null ? pm.getCurrentThermalStatus() : -1;
-            
-            // Decouple getThermalHeadroom: only query at 10s minimum interval
-            float headroom = -1;
-            long nowNs = System.nanoTime();
-            synchronized (thermalLock) {
-                lastThermal = thermal;
-                if (nowNs - lastHeadroomQueryNs >= HEADROOM_MIN_INTERVAL_NS) {
-                    float hr = pm != null ? pm.getThermalHeadroom(10) : -1;
-                    if (!Float.isNaN(hr)) {
-                        lastHeadroom = hr;
-                        lastHeadroomQueryNs = nowNs;
-                    }
-                }
-                headroom = lastHeadroom;
-            }
+            float headroom = pm != null ? pm.getThermalHeadroom(10) : -1;
             nativeDeviceStats(temp, pct, watts, thermal, Float.isNaN(headroom) ? -1 : headroom, plugged);
         } catch (Throwable t) {  // (also before libmain is loaded: UnsatisfiedLinkError)
             Log.w(TAG, "device stats: " + t);
@@ -459,6 +406,12 @@ private final Runnable report = new Runnable() {
             }, "saves").start();
             return;
         }
+        if (req == REQ_LSFG) {
+            Uri f = result == Activity.RESULT_OK && data != null ? data.getData() : null;
+            if (f == null) nativeLsfgImported(1, "");
+            else new Thread(() -> importLsfgDll(f), "lsfg-dll").start();
+            return;
+        }
         if (req == REQ_LOG) {
             Uri tree = result == Activity.RESULT_OK && data != null ? data.getData() : null;
             if (tree != null) {
@@ -515,6 +468,38 @@ private final Runnable report = new Runnable() {
             return self.getPackageManager().getPackageInfo(self.getPackageName(), 0).versionName;
         } catch (Exception e) {
             return "";
+        }
+    }
+
+    // The start screen's banner (runtime/ui/launcher.mm banner_thread, on its own thread, never the UI's): url (https,
+    // or a file:// one for tests) saved to dst, at most maxBytes. false on any failure (offline, 404, too big): dst is
+    // then left as it was.
+    public static boolean download(String url, String dst, int maxBytes) {
+        File part = new File(dst + ".part");
+        try {
+            java.net.URLConnection c = new java.net.URL(url).openConnection();
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(8000);
+            c.setUseCaches(false);
+            c.setRequestProperty("User-Agent", "BOTWRecompAndroid/" + appVersion());
+            if (c instanceof java.net.HttpURLConnection && ((java.net.HttpURLConnection) c).getResponseCode() != 200) {
+                ((java.net.HttpURLConnection) c).disconnect();
+                return false;
+            }
+            try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(part)) {
+                byte[] buf = new byte[65536];
+                long total = 0;
+                for (int n; (n = in.read(buf)) > 0;) {
+                    if ((total += n) > maxBytes) throw new IOException("over " + maxBytes + " bytes");
+                    out.write(buf, 0, n);
+                }
+            }
+            if (!part.renameTo(new File(dst))) throw new IOException("rename");
+            return true;
+        } catch (Exception e) {
+            Log.i(TAG, "banner: " + url + ": " + e);
+            part.delete();
+            return false;
         }
     }
 
@@ -575,53 +560,6 @@ private final Runnable report = new Runnable() {
         }
     }
 
-    // Write the GPU metrics report (report.json) to the picked folder (same as log).
-    // Returns 0 on success, -1 on failure.
-    public static int writeReport(String json) {
-        Uri tree = logTree();
-        if (tree == null) return -1;
-        try {
-            ContentResolver cr = self.getContentResolver();
-            String treeId = DocumentsContract.getTreeDocumentId(tree);
-            List<Doc> kids = self.children(tree, treeId);
-            Doc cur = named(kids, "report.json");
-            Uri file = cur != null ? DocumentsContract.buildDocumentUriUsingTree(tree, cur.id)
-                : DocumentsContract.createDocument(cr, DocumentsContract.buildDocumentUriUsingTree(tree, treeId), "application/json", "report.json");
-            if (file == null) return -1;
-            android.os.ParcelFileDescriptor pfd = cr.openFileDescriptor(file, "wt");
-            if (pfd == null) return -1;
-            java.io.OutputStream out = new android.os.ParcelFileDescriptor.AutoCloseOutputStream(pfd);
-            out.write(json.getBytes("UTF-8"));
-            out.close();
-            return 0;
-        } catch (Exception e) {
-            Log.w(TAG, "write report.json to picked folder", e);
-            return -1;
-        }
-    }
-
-    // Write the GPU metrics report to a temporary file and return its path.
-    // Used by native code to avoid buffer overflow issues with large JSON.
-    public static String writeReportToTempFile() {
-        try {
-            // Generate JSON from the native metrics (called from native via JNI)
-            // We'll call a native function that writes directly to the temp file
-            File tempFile = File.createTempFile("gpu_report_", ".json", self.getCacheDir());
-            tempFile.deleteOnExit();
-            
-            // Call native to write JSON directly to this file
-            int fd = android.os.ParcelFileDescriptor.open(tempFile, android.os.ParcelFileDescriptor.MODE_WRITE_ONLY).detachFd();
-            nativeWriteGpuReportToFd(fd);
-            // Note: nativeWriteGpuReportToFd closes the fd
-            
-            return tempFile.getAbsolutePath();
-        } catch (Exception e) {
-            Log.w(TAG, "write report.json to temp file", e);
-            return null;
-        }
-    }
-
-
     // ---- saves (the start screen's Settings > Saves): this version's save_0 lives in Android/data/, out of file managers'
     // reach (issue #49: edited there for cheats, the changes didn't stick), and players bring saves from emulators
     // (issue #40, the same layout: slots 0/ to 5/ with game_data.sav, option.sav). Export writes it as one .zip where
@@ -636,6 +574,42 @@ private final Runnable report = new Runnable() {
             i.setType("*/*");  // (zip types vary by provider: application/zip, application/x-zip-compressed...)
             return i;
         });
+    }
+
+    // ---- frame generation's Lossless.dll (Video > Frame generation > Import Lossless.dll): a copy in the app's own
+    // files, which the runtime reads without All files access (vulkan/lsfg/lsfg_present.c vk_fg_dll_path, #437 #385)
+    public static void pickLsfgDll() {
+        self.runOnUiThread(() -> {
+            try {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("*/*");
+                self.startActivityForResult(i, REQ_LSFG);
+            } catch (Exception e) {
+                Log.e(TAG, "Lossless.dll picker", e);
+                nativeLsfgImported(2, e.toString());
+            }
+        });
+    }
+
+    private void importLsfgDll(Uri u) {
+        File dir = getExternalFilesDir(null), tmp = new File(dir, "Lossless.dll.tmp"), dst = new File(dir, "Lossless.dll");
+        try (InputStream in = getContentResolver().openInputStream(u)) {
+            if (in == null) throw new IOException("can't open the file");
+            copy(in, tmp);
+            byte[] head = new byte[2];
+            try (InputStream h = new java.io.FileInputStream(tmp)) {
+                if (h.read(head) != 2 || head[0] != 'M' || head[1] != 'Z') throw new IOException("not a Windows DLL - pick Lossless.dll");
+            }
+            if (dst.exists() && !dst.delete()) throw new IOException("can't replace the copy before");
+            if (!tmp.renameTo(dst)) throw new IOException("can't put the copy in place");
+            Log.i(TAG, "Lossless.dll imported into " + dst + " (" + dst.length() + " bytes)");
+            nativeLsfgImported(0, dst.getAbsolutePath());
+        } catch (Exception e) {
+            tmp.delete();
+            Log.w(TAG, "Lossless.dll import", e);
+            nativeLsfgImported(2, e.getMessage() != null ? e.getMessage() : e.toString());
+        }
     }
 
     public static void pickSaveImportFolder() { pick(REQ_SAVE_IN_TREE, () -> new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)); }
@@ -962,9 +936,12 @@ private final Runnable report = new Runnable() {
     // PC from the same files), used instead of building it on the phone when it's for this version and this app
     private Doc preLib, preId, preGame;
 
+    private int searched;  // (folders listed by find, since importGame began)
+
     private void find(Uri tree, Doc dir, int depth) {
         if (depth > 4 || (exefs != null && (romfs != null || romfsImage != null))) return;
         List<Doc> kids = children(tree, dir.id);
+        if (++searched % 10 == 0) nativeImportSearched(searched);
         if (preLib == null && named(kids, "botwgame.so") != null && named(kids, "botwgame.so.id") != null &&
             named(kids, "botwgame.so.game") != null) {
             preLib = named(kids, "botwgame.so");
@@ -1102,6 +1079,7 @@ private final Runnable report = new Runnable() {
             exefs = romfs = romfsImage = romfsImageDir = null;
             preLib = preId = preGame = null;
             listedTwice = 0;
+            searched = 0;
             packages = false;
             Doc root = new Doc();
             root.id = DocumentsContract.getTreeDocumentId(tree);
@@ -1313,6 +1291,54 @@ private final Runnable report = new Runnable() {
     private static boolean dlgDone;
     private static String dlgText;
 
+    // The fastest refresh the screen offers at its current resolution (vulkan/device.c, Frame rate 40 / 45): SDL knows
+    // only the current mode, and HyperOS keeps a game at 60 Hz on a 120 Hz screen until the window asks for more. 0:
+    // unknown.
+    public static float maxRefreshRate() {
+        BOTWRecompAndroidActivity a = self;
+        if (a == null) return 0;
+        try {
+            android.view.Display d = a.getDisplay();
+            if (d == null) return 0;
+            android.view.Display.Mode cur = d.getMode();
+            float best = 0;
+            for (android.view.Display.Mode m : d.getSupportedModes())
+                if (m.getPhysicalWidth() == cur.getPhysicalWidth() && m.getPhysicalHeight() == cur.getPhysicalHeight())
+                    best = Math.max(best, m.getRefreshRate());
+            return best;
+        } catch (Throwable t) {
+            Log.w("BOTWRecompAndroid", "maxRefreshRate: " + t);
+            return 0;
+        }
+    }
+
+    // The game's vibration on the phone's (or a handheld's) own motor, where the controller has none (hle/input.c
+    // input_rumble_apply, Controls > Vibration): a one-shot of ms at amplitude 1-255 the native side renews while the
+    // game keeps vibrating, so a stalled game stops it; 0 stops it now.
+    public static void vibrateDevice(int amplitude, int ms) {
+        BOTWRecompAndroidActivity a = self;
+        if (a == null) return;
+        try {
+            android.os.Vibrator v;
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                android.os.VibratorManager vm = (android.os.VibratorManager) a.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                v = vm != null ? vm.getDefaultVibrator() : null;
+            } else {
+                v = (android.os.Vibrator) a.getSystemService(Context.VIBRATOR_SERVICE);
+            }
+            if (v == null || !v.hasVibrator()) return;
+            if (amplitude <= 0) { v.cancel(); return; }
+            int amp = v.hasAmplitudeControl() ? Math.max(1, Math.min(255, amplitude)) : android.os.VibrationEffect.DEFAULT_AMPLITUDE;
+            // as a game's (media), not the default touch feedback: with the phone's touch vibration off, HyperOS ignored
+            // every one ("ignored_for_settings", usage TOUCH - POCO F7 Ultra, 2026-11-14)
+            android.media.AudioAttributes aa = new android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_GAME).build();
+            v.vibrate(android.os.VibrationEffect.createOneShot(ms, amp), aa);
+        } catch (Throwable t) {
+            Log.w("BOTWRecompAndroid", "vibrateDevice: " + t);
+        }
+    }
+
     public static boolean driverErrorDialog(String text) {
         BOTWRecompAndroidActivity a = self;
         if (a == null) return false;
@@ -1376,6 +1402,19 @@ private final Runnable report = new Runnable() {
 
     // How the previous run ended (ApplicationExitInfo), for the log: a setup that vanished with nothing in the log was
     // the system closing the app - for memory or something else (issue #18). "" when unknown.
+    // The log's first line: which build wrote it, on what ("0.4.0-beta (versionCode 39), Xiaomi 2510DPC44G, Android 16
+    // (API 36)") - the reports' logs couldn't be told apart by version.
+    private String appLine() {
+        String v = "?";
+        try {
+            android.content.pm.PackageInfo p = getPackageManager().getPackageInfo(getPackageName(), 0);
+            v = p.versionName + " (versionCode " + p.getLongVersionCode() + ")";
+        } catch (Exception ignored) {
+        }
+        return v + ", " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL + ", Android "
+                + android.os.Build.VERSION.RELEASE + " (API " + android.os.Build.VERSION.SDK_INT + ")";
+    }
+
     private static final String[] EXIT_REASONS = {"unknown", "exit self", "signaled", "low memory", "crash", "native crash",
             "not responding", "initialization failure", "permission change", "excessive resource usage", "user requested",
             "user stopped", "dependency died", "other", "freezer", "package state change", "package updated"};
@@ -1392,6 +1431,40 @@ private final Runnable report = new Runnable() {
                     e.getPss() / 1024, e.getRss() / 1024, e.getDescription());
         } catch (Exception e) {
             return "";
+        }
+    }
+
+    // A device reboot may leave no process crash report. Preserve the previous boot count
+    // once per process so activity recreation does not masquerade as a new test session.
+    private synchronized String bootState() {
+        if (bootState != null) return bootState;
+        int current = -1;
+        try { current = android.provider.Settings.Global.getInt(getContentResolver(),
+                android.provider.Settings.Global.BOOT_COUNT, -1); }
+        catch (Exception ignored) { /* Some firmware restricts access to this counter. */ }
+        android.content.SharedPreferences p = getSharedPreferences("crash_diagnostics", MODE_PRIVATE);
+        int previous = p.getInt("boot_count", -1);
+        bootState = "boot count " + current + ", previous session " + previous + ", uptime "
+                + android.os.SystemClock.elapsedRealtime() / 1000 + " s; "
+                + (current >= 0 && previous >= 0 ? (current > previous ? "system rebooted between sessions"
+                   : current == previous ? "same system boot" : "boot counter reset") : "reboot status unknown");
+        if (!p.edit().putInt("boot_count", current).commit())
+            Log.w(TAG, "could not persist boot counter for crash diagnostics");
+        return bootState;
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+            android.app.ActivityManager.MemoryInfo info = new android.app.ActivityManager.MemoryInfo();
+            am.getMemoryInfo(info);
+            android.os.Debug.MemoryInfo process = new android.os.Debug.MemoryInfo();
+            android.os.Debug.getMemoryInfo(process);
+            nativeMemoryPressure(level, info.availMem, info.totalMem, info.threshold, info.lowMemory, process.getTotalPss());
+        } catch (Exception | UnsatisfiedLinkError e) {
+            Log.w(TAG, "memory pressure level " + level + " (details unavailable)");
         }
     }
 
@@ -1526,11 +1599,11 @@ private final Runnable report = new Runnable() {
         });
     }
 
-    // the folder holding romfs/: dir itself or one below it (3 levels at most)
+    // the folder holding romfs/ or exefs/ (code mods: runtime/codemods.h): dir itself or one below it (3 levels at most)
     private Doc modFolder(Uri tree, Doc dir, int depth) {
         List<Doc> kids = children(tree, dir.id);
-        Doc r = named(kids, "romfs");
-        if (r != null && r.dir) return dir;
+        Doc r = named(kids, "romfs"), x = named(kids, "exefs");
+        if ((r != null && r.dir) || (x != null && x.dir)) return dir;
         if (depth >= 3) return null;
         for (Doc k : kids) {
             if (!k.dir) continue;
@@ -1568,7 +1641,7 @@ private final Runnable report = new Runnable() {
             }
             Doc mod = modFolder(tree, root, 0);
             if (mod == null) {
-                nativeModImportDone("0|No romfs folder in the selected folder.");
+                nativeModImportDone("0|No romfs or exefs folder in the selected folder.");
                 return;
             }
             String name = mod.name == null ? "mod" : mod.name.replaceAll("[^A-Za-z0-9 ._()\\-]", "_").trim();
@@ -1578,7 +1651,7 @@ private final Runnable report = new Runnable() {
             if (!mods.isDirectory() && !mods.mkdirs()) throw new IOException("Could not create the mods folder.");
             if (modInPlace) {  // its folder where it is: noted, not copied
                 String at = documentPath(mod.id);
-                if (at == null || !new File(at, "romfs").isDirectory())
+                if (at == null || !(new File(at, "romfs").isDirectory() || new File(at, "exefs").isDirectory()))
                     throw new IOException("This folder can't be used in place; choose Game files: Copy them, or a folder on the phone's storage.");
                 deleteTree(new File(mods, name));  // (a copy imported before: the noted folder from now on)
                 try (OutputStream o = new FileOutputStream(new File(mods, name + ".link"))) {
@@ -1590,8 +1663,9 @@ private final Runnable report = new Runnable() {
             new File(mods, name + ".link").delete();  // (one noted before: the copy from now on)
             stage = new File(mods, ".import-" + name);
             deleteTree(stage);
-            Doc romfsDoc = named(children(tree, mod.id), "romfs");
-            copyDocs(tree, romfsDoc, new File(stage, "romfs"));
+            Doc romfsDoc = named(children(tree, mod.id), "romfs"), exefsDoc = named(children(tree, mod.id), "exefs");
+            if (romfsDoc != null && romfsDoc.dir) copyDocs(tree, romfsDoc, new File(stage, "romfs"));
+            if (exefsDoc != null && exefsDoc.dir) copyDocs(tree, exefsDoc, new File(stage, "exefs"));  // (code mods)
             for (Doc k : children(tree, mod.id))  // (its notes: the menu shows one as its description)
                 if (!k.dir && k.name != null && k.name.toLowerCase().endsWith(".txt")) copyDoc(tree, k, new File(stage, k.name));
             File dst = new File(mods, name);

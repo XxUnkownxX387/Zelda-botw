@@ -6,9 +6,7 @@
 //                          the thread's Cpu, rt_svc runs on the host stack, the registers come back
 //   mrs/msr tpidr_el0   -> the guest's TPIDR_EL0 in its Cpu (bionic's TLS stays in the real register)
 //   mrs tpidrro_el0     -> the guest's TPIDRRO_EL0 (its ThreadLocalRegion) from its Cpu
-//   mrs cntvct_el0      -> the tick scaled to the Switch's 19.2 MHz (the counter's own frequency: a MediaTek at
-//                           13000000 gives ticks * 19200000 / cntfrq - the game's timing was off, "NOT the Switch's");
-//   mrs cntfrq_el0      -> 19200000 (the Switch's 19.2 MHz: the frequency the game's clock is built on)
+//   mrs cntpct_el0      -> mrs cntvct_el0 (the virtual counter: readable by apps; 19.2 MHz on Snapdragon, as the Switch)
 // x18 is left alone: the game uses it as an ordinary register (~38,000 places), and Linux keeps it across context
 // switches; the gates give the host its own x18 back while C runs (bionic's shadow call stack lives there).
 // Host functions (HLE: NVN, rtld's callbacks, imports) keep their fake addresses at HLE_BASE, now real code: each
@@ -24,6 +22,7 @@
 
 #include "hle.h"
 #include "kernel.h"
+#include "codemods.h"
 #include "rt.h"
 #include "settings.h"
 
@@ -37,7 +36,6 @@ static pthread_mutex_t tab_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void native_enter(Cpu *c, uint64_t addr);  // native_gate.S
 extern char native_svc_gate[], native_hle_gate[];
-extern char native_cntvct_gate[];  // native_gate.S: the cntvct (the frame-pace counter gate)
 
 // Chosen per boot (main.c boot): the setting (Native game code), or LARECOMP_NATIVE=0/1 over it
 static bool g_on;
@@ -88,33 +86,17 @@ void native_call(Cpu *c, uint64_t addr) {
     c->x[30] = lr;
 }
 
-// ---- the gates' counters (runtime/native.c: the hot path's profile - how many times each gate fired. The values
-// go through native_gate_counts; the game reads them like the other native_* helpers, rt.h)
-static uint64_t g_gate_svc, g_gate_cntvct, g_gate_hle, g_gate_fix;
-__attribute__((visibility("hidden"))) void native_gate_counts(uint64_t *svc, uint64_t *cntvct, uint64_t *hle, uint64_t *fix) {
-    if (svc) *svc = (uint64_t)__atomic_load_n(&g_gate_svc, __ATOMIC_RELAXED);
-    if (cntvct) *cntvct = (uint64_t)__atomic_load_n(&g_gate_cntvct, __ATOMIC_RELAXED);
-    if (hle) *hle = (uint64_t)__atomic_load_n(&g_gate_hle, __ATOMIC_RELAXED);
-    if (fix) *fix = (uint64_t)__atomic_load_n(&g_gate_fix, __ATOMIC_RELAXED);
-}
 // ---- the gates' C side (on the host stack; c holds the guest's registers)
-void native_svc_c(Cpu *c, uint32_t imm) { __atomic_fetch_add(&g_gate_svc, 1, __ATOMIC_RELAXED); rt_svc(c, imm, c->x[30]); }
-
-void native_cntvct_c(Cpu *c, uint32_t n, uint64_t mode) {
-    // The mrs gate's C side: the answer goes back in the register the game read it from (the gate restores all
-    // the others from the Cpu, and NZCV). mrs xN, cntfrq_el0 -> the Switch's 19.2 MHz (the frequency the game's clock
-    // is built on); mrs xN, cntvct_el0 -> the counter's raw value at the device's own frequency, scaled to the
-    // Switch's tick (fixed point, no division on the hot path).
-    __atomic_fetch_add(&g_gate_cntvct, 1, __ATOMIC_RELAXED);
-    c->x[n] = mode ? 19200000ull : native_ticks();
-}
+void native_svc_c(Cpu *c, uint32_t imm) { rt_svc(c, imm, c->x[30]); }
 
 HostFn hle_slot_fn(uint64_t pc);  // dispatch.c
+void kernel_hle_enter(void), kernel_hle_leave(void);  // kernel.c (a core's turn owed by a wait in the call)
 void native_hle_c(Cpu *c, uint32_t i) {
-    __atomic_fetch_add(&g_gate_hle, 1, __ATOMIC_RELAXED);
     rt_unwind_point();
     HostFn f = hle_slot_fn(HLE_BASE + 16ull * i);
+    kernel_hle_enter();
     f(c);
+    kernel_hle_leave();
 }
 
 // ---- the rewriter
@@ -136,7 +118,6 @@ static uint32_t enc_ldr(int t, int n, int off) { return 0xF9400000u | ((uint32_t
 #define MSR_TPIDR 0xD51BD040u
 #define MRS_CNTPCT 0xD53BE020u
 #define MRS_CNTVCT 0xD53BE040u
-#define MRS_CNTFRQ 0xD53BE000u
 
 // One stub per site, 80 bytes (16-aligned: the literal at +40 / +72). The svc's frame: [sp] x16, x17, [sp + 16] x30,
 // [sp + 24] the svc number, [sp + 32] a third register for native_svc_gate.
@@ -181,24 +162,53 @@ static uint64_t stub_tls(uint32_t *s, uint64_t at, uint64_t site, int n, int off
     memcpy(&s[18], &(uint64_t){(uint64_t)(uintptr_t)g_native_tab}, 8);
     return 80;
 }
-// mrs xN, cntvct_el0 (the counter: its raw value at the device's own frequency -> the scaled tick) or mrs xN,
-// cntfrq_el0 (the frequency: the Switch's 19.2 MHz, mode 1). The frame is the svc gate's; x17 = the mrs's destination
-// register, x2 = the mrs's source (0: cntvct, 1: cntfrq). The gate runs native_cntvct_c and brings the answer back in
-// the destination, the other registers and NZCV (and the FP/SIMD) as they were.
-static uint64_t stub_cntvct(uint32_t *s, uint64_t at, uint64_t site, uint32_t n, uint32_t mode) {
-    s[0] = 0xD100C3FFu;                                        // sub sp, sp, #48
-    s[1] = enc_stp(16, 17, SP, 0);                            // stp x16, x17, [sp]
-    s[2] = enc_str(30, SP, 16);                               // str x30, [sp, #16]
-    s[3] = 0xD2800011u | (n << 5);                            // movz x17, #n
-    s[4] = 0xD2800000u | ((mode & 0x7FFFu) << 5) | 2;        // movz x2, #mode
-    s[5] = enc_ldr_lit(16, at + 20, at + 72);               // ldr x16, =native_cntvct_gate
-    s[6] = 0xD63F0200u;                                       // blr x16
-    s[7] = enc_ldp(16, 17, SP, 0);                           // ldp x16, x17, [sp]
-    s[8] = enc_ldr(30, SP, 16);                              // ldr x30, [sp, #16]
-    s[9] = 0x9100C3FFu;                                       // add sp, sp, #48
-    s[10] = enc_b(at + 40, site + 4);                        // b site+4
-    memcpy(&s[18], &(uint64_t){(uint64_t)(uintptr_t)native_cntvct_gate}, 8);
-    return 80;
+
+// ---- the Switch's tick rate. The game counts the system counter at 19.2 MHz (the sdk reads it inline, svc
+// GetSystemTick answers it: rt_ticks). Snapdragon's counter runs at that rate, MediaTek's at 13 MHz (POCO X8 Pro Max's
+// Dimensity, 2026-11-13 log): read as they are, every span the game measured came out 0.68 of its length. Where the
+// counter's rate differs, each read is scaled to 19.2 MHz (counter x g_tick_mul >> 32) and cntfrq_el0 answers 19.2 MHz,
+// as MKWDroid's guest_ticks does on its own clock. LARECOMP_TICK_HZ=<Hz> (a test): take the counter for that rate and
+// scale with it, 19200000 included (the scaling path, with no change of rate).
+#define SWITCH_HZ 19200000ull
+#define MRS_CNTFRQ 0xD53BE000u
+static uint64_t g_tick_mul;  // (0: read as they are)
+static void tick_init(void) {
+    uint64_t f;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    const char *e = getenv("LARECOMP_TICK_HZ");
+    bool forced = e && strtoull(e, NULL, 0) > 0;
+    if (forced) f = strtoull(e, NULL, 0);
+    g_tick_mul = forced || (f && f != SWITCH_HZ) ? (uint64_t)(((__uint128_t)SWITCH_HZ << 32) / (f ? f : SWITCH_HZ)) : 0;
+    LOG("[native] the game's code runs on the CPU (counter %llu Hz%s%s)\n", (unsigned long long)f,
+        f == SWITCH_HZ ? ", as the Switch's" : ": not the Switch's 19.2 MHz - its reads are scaled to it",
+        forced ? ", LARECOMP_TICK_HZ" : "");
+}
+// mrs xN, cntpct_el0 / cntvct_el0 -> the counter scaled: xN = (cntvct x mul) >> 32 (three temporaries, none of them xN)
+static uint64_t stub_cnt(uint32_t *s, uint64_t at, uint64_t site, int n) {
+    int t[3], k = 0;
+    for (int r = 14; r <= 17 && k < 3; r++)
+        if (r != n) t[k++] = r;
+    int a = t[0], b = t[1], c = t[2];
+    s[0] = enc_stp_pre(a, b, SP, -32);
+    s[1] = enc_str(c, SP, 16);
+    s[2] = MRS_CNTVCT | a;                                       // mrs xa, cntvct_el0
+    s[3] = enc_ldr_lit(b, at + 12, at + 40);                     // ldr xb, =mul
+    s[4] = 0x9BC07C00u | (b << 16) | (a << 5) | c;               // umulh xc, xa, xb
+    s[5] = 0x9B007C00u | (b << 16) | (a << 5) | a;               // mul xa, xa, xb
+    s[6] = 0x93C00000u | (a << 16) | (32 << 10) | (c << 5) | n;  // extr xN, xc, xa, #32
+    s[7] = enc_ldr(c, SP, 16);
+    s[8] = enc_ldp_post(a, b, SP, 32);
+    s[9] = enc_b(at + 36, site + 4);
+    memcpy(&s[10], &g_tick_mul, 8);
+    return 48;
+}
+// mrs xN, cntfrq_el0 -> xN = 19200000 (the rate the scaled reads count at)
+static uint64_t stub_frq(uint32_t *s, uint64_t at, uint64_t site, int n) {
+    s[0] = 0xD2800000u | ((uint32_t)(SWITCH_HZ & 0xFFFF) << 5) | n;          // movz xN, #0xf800
+    s[1] = 0xF2A00000u | ((uint32_t)(SWITCH_HZ >> 16) << 5) | n;             // movk xN, #0x124, lsl #16
+    s[2] = enc_b(at + 8, site + 4);
+    s[3] = 0xD503201Fu;
+    return 16;
 }
 
 // ---- the game's fixes (tools/patches.py, the same ones at the same addresses: there they are C in place of one
@@ -236,6 +246,310 @@ static int fix_tag_null(Cpu *c) {
     c->x[0] = 0;
     return 2;
 }
+// A stale actor (tools/patches.py STALE_ACTOR_SITES, the same sites and the same check; SavageWindRecomp's, #415 #596):
+// an actor already gone, or its link (+ 0x570) or the link's + 0x88, outside the game's heap (hle/framepace.c
+// rt_actor_link_valid, which logs it). fix_tag_null above only saw the link, one instruction after the
+// `ldr x8, [x0, #0x570]` that crashed on such an actor (#611: 1.8.2 Native, guest pc 1010f7eb4); on 1.8.2 and 1.9.0
+// these take its place, so the helper still costs one trip through the gate a call, not two.
+int rt_actor_link_valid(uint64_t actor);   // hle/framepace.c
+// At the helper's `cbz x0, <none>` (the link, its second copy: answers 0) and the kind's (whose <none> answers for
+// itself): no actor or a stale one goes to <none> (the alt address), else on to the `ldr x8, [x0, #0x570]`.
+static int fix_stale_cbz_clear(Cpu *c) {
+    if (c->x[0] && rt_actor_link_valid(c->x[0])) return 3;
+    c->x[0] = 0;
+    return 1;
+}
+static int fix_stale_cbz_keep(Cpu *c) { return c->x[0] && rt_actor_link_valid(c->x[0]) ? 3 : 1; }
+// At `ldr x8, [x19, #0x570]` (x19 not null there): the camera target's copy of the helper leaves by its path of "no
+// target", the checks of an actor's flag by name by their "no such flag" (the alt address).
+static int fix_stale_link(Cpu *c) { return rt_actor_link_valid(c->x[19]) ? 0 : 1; }
+// At an AI message's `ldr x20, [x1, #0x5f0]`: a link whose actor is null sends nothing (its `strb wzr, [x0, #0x14]`,
+// then the function's false).
+static int fix_stale_ai_msg(Cpu *c) {
+    if (c->x[1]) return 0;
+    *(uint8_t *)(uintptr_t)(c->x[0] + 0x14) = 0;
+    return 1;
+}
+// The touch controls' direct camera (hle/touch_cam.c; tools/patches.py _cam_*, the same sites): the cameras' stick
+// input, the chase-like ones' squared pitch, the aiming ones' pitch scale, the game's camera inversion options.
+int rt_cam_stick(uint64_t out);
+int rt_cam_pitch(float *y);
+uint32_t rt_cam_pitch_scale(uint32_t lat, uint32_t lng);
+void rt_cam_reverse(int axis, int inverted);
+void rt_cam_speed(float s);
+static int fix_cam_speed(Cpu *c) { float s; memcpy(&s, &c->v[0], 4); rt_cam_speed(s); return 0; }  // (its end: s0)
+static int fix_cam_stick(Cpu *c) { return rt_cam_stick(c->x[0]) ? 2 : 0; }  // (the function's first instruction)
+static int fix_cam_pitch(Cpu *c) {  // fnmul s3, s0, s0 (fmul s1, s0, s0 just above)
+    float y;
+    memcpy(&y, &c->v[0], 4);
+    if (!rt_cam_pitch(&y)) return 0;
+    c->v[1] = c->v[3] = 0;
+    memcpy(&c->v[1], &y, 4), memcpy(&c->v[3], &y, 4);
+    return 3;
+}
+static int cam_pitch_scale(Cpu *c, uint64_t lng_at) {  // ldr s1, [x8]; the next parameter's pointer: lngStickScale's
+    c->v[1] = rt_cam_pitch_scale(*(const uint32_t *)(uintptr_t)c->x[8],
+                                 *(const uint32_t *)(uintptr_t)*(const uint64_t *)(uintptr_t)(c->x[19] + lng_at));
+    return 3;
+}
+static int fix_cam_pitch_aim(Cpu *c) { return cam_pitch_scale(c, 0x2d0); }
+static int fix_cam_pitch_item(Cpu *c) { return cam_pitch_scale(c, 0x2c0); }
+// At the `tbz w0, #0, <not inverted>` after the option's getter (the alt address: where that goes)
+static int fix_cam_reverse_x(Cpu *c) { rt_cam_reverse(0, c->x[0] & 1); return c->x[0] & 1 ? 3 : 1; }
+static int fix_cam_reverse_y(Cpu *c) { rt_cam_reverse(1, c->x[0] & 1); return c->x[0] & 1 ? 3 : 1; }
+// #333: observe the task's registered queue node before setup consumes it and before
+// cancellation removes it. Opt-in only; replay the original instructions unchanged.
+typedef struct { uint64_t before, after, thread, when; unsigned phase; int core; } Task160Event;
+typedef struct { uint64_t task; unsigned sequence; Task160Event events[4]; } Task160History;
+static Task160History task160_history[2048];
+static pthread_mutex_t task160_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned task160_slot(uint64_t task) { return (unsigned)((task >> 4) ^ (task >> 16)) & 2047; }
+static int trace_task160_write(uint64_t task, uint64_t after, unsigned phase) {
+    if (task < GUEST_LO || task > GUEST_HI - 0x198) return 0;
+    uint64_t before = *(const uint64_t *)(uintptr_t)(task + 0x128);
+    KThread *t = kernel_current_thread();
+    Task160Event e = {before, after, t ? t->id : 0, plat_now_ns(), phase,
+                     t ? __atomic_load_n(&t->core, __ATOMIC_ACQUIRE) : -1};
+    pthread_mutex_lock(&task160_lock);
+    Task160History *h = &task160_history[task160_slot(task)];
+    if (h->task != task) { h->task = task; h->sequence = 0; }
+    h->events[h->sequence++ & 3] = e;
+    pthread_mutex_unlock(&task160_lock);
+    return 0;
+}
+static void trace_task160_history(uint64_t task) {
+    Task160History h;
+    pthread_mutex_lock(&task160_lock);
+    h = task160_history[task160_slot(task)];
+    pthread_mutex_unlock(&task160_lock);
+    if (h.task != task) { LOG("[task160] node history unavailable (no record or slot reused)\n"); return; }
+    for (unsigned i = h.sequence > 4 ? h.sequence - 4 : 0; i < h.sequence; i++) {
+        Task160Event e = h.events[i & 3];
+        LOG("[task160] node history task=%llx phase=%u before=%llx after=%llx thread=%llu core=%d time=%llu\n",
+            (unsigned long long)task, e.phase, (unsigned long long)e.before, (unsigned long long)e.after,
+            (unsigned long long)e.thread, e.core, (unsigned long long)e.when);
+    }
+}
+static int trace_task160_reset(Cpu *c) { return trace_task160_write(c->x[19], 0, 1); }
+static int trace_task160_assign(Cpu *c) { return trace_task160_write(c->x[28] - 0x128, c->x[26], 2); }
+static void trace_task160_rejection(Cpu *c, const char *phase) {
+    uint64_t task = c->x[19];
+    uint32_t request[8] = {0}; uint64_t node = 0, node_fields[12] = {0};
+    if (task >= GUEST_LO && task <= GUEST_HI - 0x198) {
+        memcpy(request, (const void *)(uintptr_t)(task + 0x130), sizeof request);
+        memcpy(&node, (const void *)(uintptr_t)(task + 0x128), sizeof node);
+    }
+    if (node >= GUEST_LO && node <= GUEST_HI - sizeof node_fields)
+        memcpy(node_fields, (const void *)(uintptr_t)node, sizeof node_fields);
+    KThread *t = kernel_current_thread();
+    LOG("[task160] rejection %s task=%llx node=%llx manager=%llx list=%llx thread=%llu core=%d\n",
+        phase, (unsigned long long)task, (unsigned long long)node, (unsigned long long)c->x[21],
+        (unsigned long long)c->x[25], (unsigned long long)(t ? t->id : 0),
+        t ? __atomic_load_n(&t->core, __ATOMIC_ACQUIRE) : -1);
+    LOG("[task160] request +130=%x/%x/%x/%x/%x/%x/%x/%x; x8-x15=%llx/%llx/%llx/%llx/%llx/%llx/%llx/%llx\n",
+        request[0], request[1], request[2], request[3], request[4], request[5], request[6], request[7],
+        (unsigned long long)c->x[8], (unsigned long long)c->x[9], (unsigned long long)c->x[10],
+        (unsigned long long)c->x[11], (unsigned long long)c->x[12], (unsigned long long)c->x[13],
+        (unsigned long long)c->x[14], (unsigned long long)c->x[15]);
+    for (unsigned i = 0; i < 12; i += 4)
+        LOG("[task160] node +%x=%llx/%llx/%llx/%llx\n", i * 8,
+            (unsigned long long)node_fields[i], (unsigned long long)node_fields[i+1],
+            (unsigned long long)node_fields[i+2], (unsigned long long)node_fields[i+3]);
+}
+static int trace_task160_reject(Cpu *c) { trace_task160_rejection(c, "before removal"); return 0; }
+static int trace_task160_evict(Cpu *c) {
+    trace_task160_rejection(c, "before zeroing");
+    return trace_task160_write(c->x[28] - 0x128, 0, 3);
+}
+static int trace_task160_remove(Cpu *c) { return trace_task160_write(c->x[20], 0, 4); }
+static int trace_task160_destroy(Cpu *c) { return trace_task160_write(c->x[19], 0, 5); }
+static void trace_task160(uint64_t manager, uint64_t task, uint64_t lr, const char *phase) {
+    static unsigned count;
+    if (task < GUEST_LO || task > GUEST_HI - 0x198) return;
+    uint64_t node = *(const uint64_t *)(uintptr_t)(task + 0x128);
+    if (__atomic_fetch_add(&count, 1, __ATOMIC_RELAXED) < 40 || !node)
+        LOG("[task160] %s manager=%llx task=%llx node=%llx owner=%llx flags=%x lr=%llx\n", phase,
+            (unsigned long long)manager, (unsigned long long)task, (unsigned long long)node,
+            (unsigned long long)*(const uint64_t *)(uintptr_t)(task + 0x150),
+            *(const uint8_t *)(uintptr_t)(task + 0x192), (unsigned long long)lr);
+    if (!node) trace_task160_history(task);
+}
+static int trace_task160_setup(Cpu *c) { trace_task160(c->x[21], c->x[19], c->x[30], "setup"); return 0; }
+static int trace_task160_cancel(Cpu *c) { trace_task160(c->x[0], c->x[1], c->x[30], "cancel"); return 0; }
+typedef struct { uint64_t descriptor, buffer, caller; int bound; } Output160History;
+static Output160History output160_history[1024];
+static pthread_mutex_t output160_lock = PTHREAD_MUTEX_INITIALIZER;
+static void output160_event(uint64_t descriptor, uint64_t buffer, uint64_t caller, int bound) {
+    unsigned slot = (unsigned)((descriptor >> 4) ^ (descriptor >> 16)) & 1023;
+    pthread_mutex_lock(&output160_lock);
+    output160_history[slot] = (Output160History){descriptor, buffer, caller, bound};
+    pthread_mutex_unlock(&output160_lock);
+}
+static int trace_output160_construct(Cpu *c) { output160_event(c->x[19], 0, c->x[30], 0); return 0; }
+static int trace_output160_bind(Cpu *c) { output160_event(c->x[0], c->x[1], c->x[30], 1); return 0; }
+typedef struct { Cpu *cpu; uint64_t sp, descriptor, input, target; } Cursor160History;
+static Cursor160History cursor160_history[1024];
+// Bounded observation only: preserve the game's pool selection/release behavior.
+typedef struct { uint64_t pool, buffer, index, cpu; unsigned phase; } Pool160Event;
+static Pool160Event pool160_events[64];
+static unsigned pool160_sequence;
+static void trace_pool160_event(Cpu *c, uint64_t pool, uint64_t buffer, uint64_t index, unsigned phase) {
+    Pool160Event recent[64];
+    unsigned total = 0;
+    int count = 0; uint64_t buffers = 0, flags = 0;
+    if (pool < GUEST_LO || pool > GUEST_HI - 0x92) return;
+    const uint8_t *p = (const uint8_t *)(uintptr_t)pool;
+    memcpy(&count, p + 0x58, 4);
+    // A pool of zero means this object needs no scratch buffer; zero is normal.
+    bool failed = !buffer && phase == 1 && count > 0;
+    pthread_mutex_lock(&output160_lock);
+    pool160_events[pool160_sequence++ & 63] = (Pool160Event){pool, buffer, index, (uint64_t)(uintptr_t)c, phase};
+    if (failed) {
+        total = pool160_sequence < 64 ? pool160_sequence : 64;
+        for (unsigned i = 0; i < total; i++) recent[i] = pool160_events[(pool160_sequence - total + i) & 63];
+    }
+    pthread_mutex_unlock(&output160_lock);
+    if (!total) return;
+    if (pool >= GUEST_LO && pool <= GUEST_HI - 0x92) {
+        memcpy(&buffers, p + 0x50, 8); memcpy(&flags, p + 0x60, 8);
+        LOG("[pool160] null selection pool=%llx count=%d buffers=%llx flags=%llx cpu=%llx\n",
+            (unsigned long long)pool, count, (unsigned long long)buffers,
+            (unsigned long long)flags, (unsigned long long)(uintptr_t)c);
+        if (count > 0 && count <= 64 && buffers >= GUEST_LO && buffers <= GUEST_HI - (uint64_t)count * 8 &&
+            flags >= GUEST_LO && flags <= GUEST_HI - (uint64_t)count)
+            for (int i = 0; i < count; i++) {
+                uint64_t b; memcpy(&b, (const void *)(uintptr_t)(buffers + (uint64_t)i * 8), 8);
+                LOG("[pool160] slot=%d buffer=%llx busy=%u\n", i, (unsigned long long)b,
+                    *(const uint8_t *)(uintptr_t)(flags + i));
+            }
+    }
+    for (unsigned i = 0; i < total; i++) if (recent[i].pool == pool)
+        LOG("[pool160] history phase=%u pool=%llx buffer=%llx index=%llu cpu=%llx\n", recent[i].phase,
+            (unsigned long long)pool, (unsigned long long)recent[i].buffer,
+            (unsigned long long)recent[i].index, (unsigned long long)recent[i].cpu);
+}
+static int trace_pool160_select(Cpu *c) { trace_pool160_event(c, c->x[19], c->x[8], c->x[22], 1); return 0; }
+static int trace_pool160_release(Cpu *c) { trace_pool160_event(c, c->x[20], c->x[21], c->x[9], 2); return 0; }
+static int trace_pool160_configure(Cpu *c) { trace_pool160_event(c, c->x[0], c->x[1], c->x[2], 3); return 0; }
+// Experimental #333 guard: keep one workspace owner's configure/use/release
+// transaction together. Only installed with LARECOMP_FIX_WORKSPACE160=1.
+// Bounded stripes may serialize unrelated owners on a hash collision.
+#define WORKSPACE160_GUARDS 256
+void kernel_blocking_begin(void);
+void kernel_blocking_end(void);
+static pthread_mutex_t workspace160_guards[WORKSPACE160_GUARDS];
+static pthread_once_t workspace160_once = PTHREAD_ONCE_INIT;
+static void workspace160_init(void) {
+    pthread_mutexattr_t attr;
+    if (pthread_mutexattr_init(&attr) || pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE))
+        FATAL("workspace160: cannot initialize guard attributes\n");
+    for (unsigned i = 0; i < WORKSPACE160_GUARDS; i++)
+        if (pthread_mutex_init(&workspace160_guards[i], &attr)) FATAL("workspace160: cannot initialize guard\n");
+    pthread_mutexattr_destroy(&attr);
+}
+static pthread_mutex_t *workspace160_guard(uint64_t owner) {
+    return &workspace160_guards[((owner >> 4) ^ (owner >> 16)) & (WORKSPACE160_GUARDS - 1)];
+}
+static int fix_workspace160_enter(Cpu *c) {
+    pthread_once(&workspace160_once, workspace160_init);
+    pthread_mutex_t *guard = workspace160_guard(c->x[0]);
+    int err = pthread_mutex_trylock(guard);
+    if (err == EBUSY) {
+        // A thread waiting here must not retain guest core 0: the current
+        // workspace owner may need that core to finish and release the guard.
+        kernel_blocking_begin();
+        err = pthread_mutex_lock(guard);
+        kernel_blocking_end();
+        static unsigned waits;
+        unsigned n = __atomic_fetch_add(&waits, 1, __ATOMIC_RELAXED);
+        if (n < 16 || !(n & 255))
+            LOG("[workspace160] serialized overlap owner=%llx waits=%u\n", (unsigned long long)c->x[0], n + 1);
+    }
+    if (err) FATAL("workspace160: cannot acquire guard (%d)\n", err);
+    return 0;
+}
+static int fix_workspace160_leave(Cpu *c) {
+    // x19 still holds the owner here, before the epilogue restores registers.
+    int err = pthread_mutex_unlock(workspace160_guard(c->x[19]));
+    if (err) FATAL("workspace160: cannot release guard (%d)\n", err);
+    return 0;
+}
+// Observe the indirect-call family reached after the workspace candidate. Do
+// not replace the target or suppress an invalid call; preserve the evidence.
+static int trace_virtual160(Cpu *c, uint64_t object, const char *phase) {
+    static unsigned samples;
+    uint64_t target = c->x[8];
+    bool suspect = !((target >= MAIN_BASE && target < SDK_BASE + 0x1000000) ||
+                     (target >= HLE_BASE && target < HLE_BASE + 0x14000));
+    if (!suspect && __atomic_fetch_add(&samples, 1, __ATOMIC_RELAXED) >= 16) return 0;
+    KThread *t = kernel_current_thread();
+    uint64_t fields[4] = {0};
+    if (object >= GUEST_LO && object <= GUEST_HI - sizeof fields)
+        memcpy(fields, (const void *)(uintptr_t)object, sizeof fields);
+    LOG("[virtual160] %s suspect=%d object=%llx target=%llx fields=%llx/%llx/%llx/%llx owner=%llx lr=%llx thread=%llu core=%d\n",
+        phase, suspect, (unsigned long long)object, (unsigned long long)target,
+        (unsigned long long)fields[0], (unsigned long long)fields[1],
+        (unsigned long long)fields[2], (unsigned long long)fields[3],
+        (unsigned long long)c->x[19], (unsigned long long)c->x[30],
+        (unsigned long long)(t ? t->id : 0), t ? __atomic_load_n(&t->core, __ATOMIC_ACQUIRE) : -1);
+    return 0;
+}
+static int trace_virtual160_create(Cpu *c) { return trace_virtual160(c, c->x[21], "create"); }
+static int trace_virtual160_start(Cpu *c) { return trace_virtual160(c, c->x[0], "start"); }
+static int trace_virtual160_drop(Cpu *c) { return trace_virtual160(c, c->x[20], "drop"); }
+static int trace_virtual160_update(Cpu *c) { return trace_virtual160(c, c->x[20], "update"); }
+static int trace_cursor160_entry(Cpu *c) {
+    if (!c->x[2]) LOG("[cursor160] null workspace object=%llx owner=%llx caller=%llx\n",
+        (unsigned long long)c->x[0], (unsigned long long)c->x[1], (unsigned long long)c->x[30]);
+    return 0;
+}
+static int trace_cursor160_before(Cpu *c) {
+    unsigned slot = (unsigned)((uintptr_t)c >> 6) & 1023;
+    pthread_mutex_lock(&output160_lock);
+    cursor160_history[slot] = (Cursor160History){c, c->sp, c->x[0], c->x[20], c->x[8]};
+    pthread_mutex_unlock(&output160_lock);
+    return 0;
+}
+static int trace_cursor160_after(Cpu *c) {
+    if (c->x[0]) return 0;
+    unsigned slot = (unsigned)((uintptr_t)c >> 6) & 1023;
+    pthread_mutex_lock(&output160_lock);
+    Cursor160History h = cursor160_history[slot];
+    pthread_mutex_unlock(&output160_lock);
+    if (h.cpu == c && h.sp == c->sp)
+        LOG("[cursor160] zero result descriptor=%llx input=%llx target=%llx\n",
+            (unsigned long long)h.descriptor, (unsigned long long)h.input, (unsigned long long)h.target);
+    else LOG("[cursor160] zero result: call history unavailable\n");
+    return 0;
+}
+static void trace_output160(uint64_t descriptor, uint64_t source, uint64_t lr, const char *phase) {
+    static unsigned count;
+    if (descriptor < GUEST_LO || descriptor > GUEST_HI - 0x24) {
+        LOG("[output160] %s invalid descriptor=%llx lr=%llx\n", phase,
+            (unsigned long long)descriptor, (unsigned long long)lr);
+        return;
+    }
+    const uint64_t *d = (const uint64_t *)(uintptr_t)descriptor;
+    uint64_t output = d[2];
+    if (!output) {
+        unsigned slot = (unsigned)((descriptor >> 4) ^ (descriptor >> 16)) & 1023;
+        pthread_mutex_lock(&output160_lock);
+        Output160History h = output160_history[slot];
+        pthread_mutex_unlock(&output160_lock);
+        LOG("[output160] null history descriptor=%llx last=%s buffer=%llx caller=%llx\n",
+            (unsigned long long)descriptor, h.descriptor != descriptor ? "unknown (not recorded or slot reused)"
+            : h.bound ? "buffer assigned" : "constructed, no later assignment recorded",
+            (unsigned long long)(h.descriptor == descriptor ? h.buffer : 0),
+            (unsigned long long)(h.descriptor == descriptor ? h.caller : 0));
+    }
+    if (__atomic_fetch_add(&count, 1, __ATOMIC_RELAXED) < 16 || !output)
+        LOG("[output160] %s descriptor=%llx source=%llx output=%llx fields=%llx/%llx/%llx/%x lr=%llx\n",
+            phase, (unsigned long long)descriptor, (unsigned long long)source, (unsigned long long)output,
+            (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[3],
+            *(const uint32_t *)(uintptr_t)(descriptor + 0x20), (unsigned long long)lr);
+}
+static int trace_output160_entry(Cpu *c) { trace_output160(c->x[2], c->x[0], c->x[30], "entry"); return 0; }
+static int trace_output160_load(Cpu *c) { trace_output160(c->x[20], c->x[24], c->x[30], "load (x30 is scratch)"); return 0; }
 typedef struct { int version; uint64_t addr, alt; uint32_t word; int (*fn)(Cpu *); const char *what; } Fix;
 static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset in main)
     {100, 0x70010c1aa0, 0x70010c1ad8, 0xf9400008, fix_clustered_100, "ClusteredRenderer teardown"},
@@ -243,18 +557,77 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {100, 0x7000d5dce0, 0, 0xf9404500, fix_tag_null, "tag check, no target yet"},
     {160, 0x7001861440, 0x7001861470, 0xf9400008, fix_clustered_160, "ClusteredRenderer teardown"},
     {160, 0x700161495c, 0, 0xf9412668, fix_ticks_160, "frame duration"},
+    {160, 0x7001296cfc, 0, 0xf9400388, trace_task160_setup, "task queue setup trace"},
+    {160, 0x7001297080, 0, 0xf81d0ff5, trace_task160_cancel, "task queue cancellation trace"},
+    {160, 0x70012962f4, 0, 0xf900967f, trace_task160_reset, "task node reset trace"},
+    {160, 0x700129663c, 0, 0xf900039a, trace_task160_assign, "task node assignment trace"},
+    {160, 0x7001296cc0, 0, 0xf900039f, trace_task160_evict, "task node eviction trace"},
+    {160, 0x7001296cb0, 0, 0x320003e2, trace_task160_reject, "task rejection context trace"},
+    {160, 0x700129714c, 0, 0xf900969f, trace_task160_remove, "task node removal trace"},
+    {160, 0x700128ff20, 0, 0xf900967f, trace_task160_destroy, "task node teardown trace"},
+    {160, 0x700128ff7c, 0, 0xf900967f, trace_task160_destroy, "task node teardown reset trace"},
+    {160, 0x7001db55ec, 0, 0xd10643ff, trace_output160_entry, "output buffer entry trace"},
+    {160, 0x7001db5a4c, 0, 0xf9400a8a, trace_output160_load, "output buffer load trace"},
+    {160, 0x7001e0df64, 0, 0xb900226a, trace_output160_construct, "output buffer construction trace"},
+    {160, 0x7001e0e03c, 0, 0x3941612b, trace_output160_bind, "output buffer binding trace"},
+    {160, 0x7001da0d90, 0, 0xa9bb67fa, trace_cursor160_entry, "workspace entry trace"},
+    {160, 0x7001da0f00, 0, 0xaa1403e1, trace_cursor160_before, "workspace cursor input trace"},
+    {160, 0x7001da0f08, 0, 0xb9403308, trace_cursor160_after, "workspace cursor result trace"},
+    {160, 0x7001da402c, 0, 0xf90013e8, trace_pool160_select, "workspace pool selection trace"},
+    {160, 0x7001da3ef0, 0, 0xf9403288, trace_pool160_release, "workspace pool release trace"},
+    {160, 0x7001da3d14, 0, 0xf81c0ff7, trace_pool160_configure, "workspace pool configuration trace"},
+    {160, 0x7001da3f1c, 0, 0xd10283ff, fix_workspace160_enter, "workspace transaction guard entry"},
+    {160, 0x7001da41e0, 0, 0xfd401be8, fix_workspace160_leave, "workspace transaction guard exit"},
+    {160, 0x7001339db4, 0, 0xaa1503e0, trace_virtual160_create, "object create call trace"},
+    {160, 0x700133becc, 0, 0xaa0003f4, trace_virtual160_start, "object start call trace"},
+    {160, 0x700133beec, 0, 0xaa1403e0, trace_virtual160_drop, "object drop call trace"},
+    {160, 0x700133e564, 0, 0xaa1403e0, trace_virtual160_update, "object update call trace"},
     {182, 0x7000d811fc, 0, 0xa9bd7bfd, fix_frame_wait, "frame wait"},
     {182, 0x70014092f4, 0, 0xb9407a68, fix_vfr, "VFR ratio"},
     {182, 0x7000da13f4, 0, 0xbd409800, fix_persp_matrix, "projection matrix"},
     {182, 0x7000da13d8, 0, 0xbd40b000, fix_persp_aspect, "projection aspect"},
-    {182, 0x70010f7eb8, 0, 0xf9404500, fix_tag_null, "tag check, no target yet"},
+    {182, 0x70010f7eb0, 0x70010f7ec0, 0xb4000080, fix_stale_cbz_clear, "stale actor: helper"},
+    {182, 0x70010f89b0, 0x70010f89c8, 0xb40000c0, fix_stale_cbz_clear, "stale actor: helper2"},
+    {182, 0x70010f8f4c, 0x70010f8ff4, 0xb4000540, fix_stale_cbz_keep, "stale actor: kind"},
+    {182, 0x7000cd7160, 0x7000cd7118, 0xf942ba68, fix_stale_link, "stale actor: target"},
+    {182, 0x70010f89f0, 0x70010f8a28, 0xf942ba68, fix_stale_link, "stale actor: flag"},
+    {182, 0x70010f8a60, 0x70010f8a28, 0xf942ba68, fix_stale_link, "stale actor: flag2"},
+    {182, 0x70010f8a7c, 0x70010f8a28, 0xf942ba68, fix_stale_link, "stale actor: flag3"},
+    {182, 0x70010f8aa0, 0x70010f8a28, 0xf942ba68, fix_stale_link, "stale actor: flag4"},
+    {182, 0x7000aa8160, 0x7000aa81b0, 0xf942f834, fix_stale_ai_msg, "stale actor: ai_msg"},
+    {182, 0x7000c44d10, 0, 0xd100c3ff, fix_cam_stick, "camera stick input"},
+    {182, 0x7000c469f4, 0, 0x9100c3ff, fix_cam_speed, "camera speed option"},
+    {182, 0x7000ae1c84, 0, 0x1e208803, fix_cam_pitch, "camera pitch: chase"},
+    {182, 0x7000b06e7c, 0, 0x1e208803, fix_cam_pitch, "camera pitch: shield surfing"},
+    {182, 0x7000b0ea54, 0, 0x1e208803, fix_cam_pitch, "camera pitch: wakeboard"},
+    {182, 0x7000add54c, 0, 0xbd400101, fix_cam_pitch_aim, "camera pitch: aiming"},
+    {182, 0x7000adf55c, 0, 0xbd400101, fix_cam_pitch_item, "camera pitch: a held item"},
+    {182, 0x7000c03d98, 0x7000c03da8, 0x36000080, fix_cam_reverse_x, "camera X-axis option"},
+    {182, 0x7000c03db0, 0x7000c03dc0, 0x36000080, fix_cam_reverse_y, "camera Y-axis option"},
     {190, 0x7000e9487c, 0, 0xa9bd7bfd, fix_frame_wait, "frame wait"},
     {190, 0x700151d494, 0, 0xb9407a68, fix_vfr, "VFR ratio"},
     {190, 0x7000eb4a44, 0, 0xbd409800, fix_persp_matrix, "projection matrix"},
     {190, 0x7000eb4a28, 0, 0xbd40b000, fix_persp_aspect, "projection aspect"},
-    {190, 0x700120bc48, 0, 0xf9404500, fix_tag_null, "tag check, no target yet"},
+    {190, 0x700120bc40, 0x700120bc50, 0xb4000080, fix_stale_cbz_clear, "stale actor: helper"},
+    {190, 0x700120c740, 0x700120c758, 0xb40000c0, fix_stale_cbz_clear, "stale actor: helper2"},
+    {190, 0x700120ccdc, 0x700120cd84, 0xb4000540, fix_stale_cbz_keep, "stale actor: kind"},
+    {190, 0x7000dea400, 0x7000dea3b8, 0xf942ba68, fix_stale_link, "stale actor: target"},
+    {190, 0x700120c780, 0x700120c7b8, 0xf942ba68, fix_stale_link, "stale actor: flag"},
+    {190, 0x700120c7f0, 0x700120c7b8, 0xf942ba68, fix_stale_link, "stale actor: flag2"},
+    {190, 0x700120c80c, 0x700120c7b8, 0xf942ba68, fix_stale_link, "stale actor: flag3"},
+    {190, 0x700120c830, 0x700120c7b8, 0xf942ba68, fix_stale_link, "stale actor: flag4"},
+    {190, 0x7000bbb670, 0x7000bbb6c0, 0xf942f834, fix_stale_ai_msg, "stale actor: ai_msg"},
+    {190, 0x7000d57fe0, 0, 0xd100c3ff, fix_cam_stick, "camera stick input"},
+    {190, 0x7000d59cc4, 0, 0x9100c3ff, fix_cam_speed, "camera speed option"},
+    {190, 0x7000bf5334, 0, 0x1e208803, fix_cam_pitch, "camera pitch: chase"},
+    {190, 0x7000c1a52c, 0, 0x1e208803, fix_cam_pitch, "camera pitch: shield surfing"},
+    {190, 0x7000c22104, 0, 0x1e208803, fix_cam_pitch, "camera pitch: wakeboard"},
+    {190, 0x7000bf0bfc, 0, 0xbd400101, fix_cam_pitch_aim, "camera pitch: aiming"},
+    {190, 0x7000bf2c0c, 0, 0xbd400101, fix_cam_pitch_item, "camera pitch: a held item"},
+    {190, 0x7000d17028, 0x7000d17038, 0x36000080, fix_cam_reverse_x, "camera X-axis option"},
+    {190, 0x7000d17040, 0x7000d17050, 0x36000080, fix_cam_reverse_y, "camera Y-axis option"},
 };
-int native_patch_c(Cpu *c, uint32_t i) { __atomic_fetch_add(&g_gate_fix, 1, __ATOMIC_RELAXED); return fixes[i].fn(c); }
+int native_patch_c(Cpu *c, uint32_t i) { return fixes[i].fn(c); }
 
 static uint64_t stub_fix(uint32_t *s, uint64_t at, uint64_t site, uint32_t id, uint32_t orig, uint64_t alt) {
     const uint32_t pop[3] = {enc_ldp(16, 17, SP, 0), enc_ldr(30, SP, 16), 0x9100C3FFu};  // (the frame back, add sp #48)
@@ -282,32 +655,74 @@ static uint64_t stub_fix(uint32_t *s, uint64_t at, uint64_t site, uint32_t id, u
     return 128;
 }
 
+// A test-and-set lock taken without acquire ordering: ldxr rt,[rn]; cbnz rt,<the ldxr>; stxr ws,rk,[rn];
+// cbnz ws,<the ldxr> (w or x, rk not the zero register), with no dmb ish / dmb ishld right after. Armv8 lets the loads
+// after such a lock be satisfied before it is held; the Switch's Cortex-A57 never showed it, a phone's big cores may:
+// two threads then take the same item of a queue the lock guards (BOTW 1.6.0 has 412 of these, 1.9.0 none - a job run
+// on two threads, garbage pointers 10-60 s in; found by peanuts-native, dm/tools/patch_nso.py acquire_lock_sites,
+// MIT, seedds / Swap2-Native contributors / EddizEge). The ldxr becomes an ldaxr (bit 15), the ordering Nintendo's own
+// SDK locks use. The recompiled code needs nothing: its exclusive loads are acquire atomics (runtime/cpu.h).
+static bool lock_without_acquire(const uint32_t *t, uint64_t i, uint64_t n) {
+    uint32_t w = t[i];
+    if ((w & 0xBFFFFC00u) != 0x885F7C00u || i + 4 > n) return false;  // ldxr (32 / 64-bit)
+    uint32_t c1 = t[i + 1], st = t[i + 2], c2 = t[i + 3];
+    uint32_t rt = w & 31, rn = w >> 5 & 31, rs = st >> 16 & 31, rk = st & 31;
+    // cbnz r, back <back> instructions (32 / 64-bit)
+#define CBNZ_BACK(x, r, back) (((x) & 0x7F00001Fu) == (0x35000000u | (r)) && ((x) >> 5 & 0x7FFFFu) == 0x80000u - (back))
+    bool fenced = i + 4 < n && (t[i + 4] == 0xD5033BBFu || t[i + 4] == 0xD50339BFu);  // dmb ish / dmb ishld
+    bool lock = CBNZ_BACK(c1, rt, 1) && CBNZ_BACK(c2, rs, 3) && (st & 0xBFE0FC00u) == 0x88007C00u &&  // stxr
+                (st >> 5 & 31) == rn && rk != 31 && rs != rn && rs != rk && !fenced;
+#undef CBNZ_BACK
+    return lock;
+}
+
 static void prepare_module(Module *m) {
     uint32_t *text = (uint32_t *)(uintptr_t)(m->base + m->text_off);
     uint64_t nw = m->text_size / 4, nsites = 0;
     for (uint64_t i = 0; i < nw; i++) {
         uint32_t w = text[i];
-        if ((w & 0xFFE0001Fu) == 0xD4000001u || (w & ~31u) == MRS_TPIDR || (w & ~31u) == MRS_TPIDRRO || (w & ~31u) == MSR_TPIDR
-            || (w & ~31u) == MRS_CNTPCT || (w & ~31u) == MRS_CNTFRQ)
+        if ((w & 0xFFE0001Fu) == 0xD4000001u || (w & ~31u) == MRS_TPIDR || (w & ~31u) == MRS_TPIDRRO || (w & ~31u) == MSR_TPIDR)
+            nsites++;
+        else if (g_tick_mul && ((w & ~31u) == MRS_CNTPCT || (w & ~31u) == MRS_CNTVCT || (w & ~31u) == MRS_CNTFRQ))
             nsites++;
     }
     bool is_main = m->base == MAIN_BASE;
     uint64_t nfix = sizeof fixes / sizeof *fixes;
-    uint64_t area = (m->base + m->size + 0xFFFF) & ~0xFFFFull, asize = (nsites * 80 + nfix * 128 + 0x3FFF) & ~0x3FFFull;
+    uint64_t asize = (nsites * 80 + nfix * 128 + 0x3FFF) & ~0x3FFFull;
     if (!asize) asize = 0x4000;
+    // After the module - and after code mods' modules, which sit right after main (runtime/codemods.h) - and clear of
+    // the areas already placed this boot
+    static struct { uint64_t lo, hi; } taken[8];
+    static int ntaken;
+    if (m == &g_modules[0]) ntaken = 0;
+    uint64_t end = m->base + m->size;
+    for (int k = 0; k < g_nmodules; k++)
+        if (g_modules[k].base >= end && g_modules[k].base < end + 0x100000) end = g_modules[k].base + g_modules[k].size;
+    uint64_t area = (end + 0xFFFF) & ~0xFFFFull;
+    for (bool moved = true; moved;) {
+        moved = false;
+        for (int k = 0; k < ntaken; k++)
+            if (area < taken[k].hi && area + asize > taken[k].lo) area = (taken[k].hi + 0xFFFF) & ~0xFFFFull, moved = true;
+    }
+    if (ntaken < 8) taken[ntaken].lo = area, taken[ntaken++].hi = area + asize;
     plat_commit(area, asize);
     uint64_t at = area;
-    unsigned nsvc = 0, ntls = 0, ncnt = 0;
+    unsigned nsvc = 0, ntls = 0, ncnt = 0, nfrq = 0, nlock = 0;
+    static int acq = -1;  // (LARECOMP_NATIVE_LOCKS=0: the locks left as they are)
+    if (acq < 0) acq = getenv("LARECOMP_NATIVE_LOCKS") ? atoi(getenv("LARECOMP_NATIVE_LOCKS")) != 0 : 1;
     for (uint64_t i = 0; i < nw; i++) {
         uint32_t w = text[i];
         uint64_t site = (uint64_t)(uintptr_t)&text[i];
         uint64_t len = 0;
+        if (acq && lock_without_acquire(text, i, nw)) { text[i] = w | 0x8000u; nlock++; continue; }  // ldxr -> ldaxr
         if ((w & 0xFFE0001Fu) == 0xD4000001u) len = stub_svc((uint32_t *)(uintptr_t)at, at, site, (w >> 5) & 0xFFFF), nsvc++;
         else if ((w & ~31u) == MRS_TPIDRRO) len = stub_tls((uint32_t *)(uintptr_t)at, at, site, w & 31, 288, false), ntls++;
         else if ((w & ~31u) == MRS_TPIDR) len = stub_tls((uint32_t *)(uintptr_t)at, at, site, w & 31, 280, false), ntls++;
         else if ((w & ~31u) == MSR_TPIDR) len = stub_tls((uint32_t *)(uintptr_t)at, at, site, w & 31, 280, true), ntls++;
-        else if ((w & ~31u) == MRS_CNTFRQ) { len = stub_cntvct((uint32_t *)(uintptr_t)at, at, site, w & 31, 1); ncnt++; }
-        else if ((w & ~31u) == MRS_CNTPCT) { len = stub_cntvct((uint32_t *)(uintptr_t)at, at, site, w & 31, 0); ncnt++; }
+        else if (g_tick_mul && ((w & ~31u) == MRS_CNTPCT || (w & ~31u) == MRS_CNTVCT))
+            len = stub_cnt((uint32_t *)(uintptr_t)at, at, site, w & 31), ncnt++;
+        else if (g_tick_mul && (w & ~31u) == MRS_CNTFRQ) len = stub_frq((uint32_t *)(uintptr_t)at, at, site, w & 31), nfrq++;
+        else if ((w & ~31u) == MRS_CNTPCT) { text[i] = MRS_CNTVCT | (w & 31); ncnt++; continue; }
         if (!len) continue;
         text[i] = enc_b(site, at);
         at += len;
@@ -315,9 +730,30 @@ static void prepare_module(Module *m) {
     unsigned nfixed = 0;
     for (uint32_t f = 0; is_main && f < nfix; f++) {
         if (fixes[f].version != g_game_version) continue;
+        if ((fixes[f].fn == trace_task160_setup || fixes[f].fn == trace_task160_cancel) &&
+            !getenv("LARECOMP_TRACE_TASK160")) continue;
+        if ((fixes[f].fn == trace_task160_reset || fixes[f].fn == trace_task160_assign ||
+             fixes[f].fn == trace_task160_evict || fixes[f].fn == trace_task160_remove ||
+             fixes[f].fn == trace_task160_destroy || fixes[f].fn == trace_task160_reject) && !ENV("LARECOMP_TRACE_TASK160")) continue;
+        if ((fixes[f].fn == trace_output160_entry || fixes[f].fn == trace_output160_load ||
+             fixes[f].fn == trace_output160_construct || fixes[f].fn == trace_output160_bind) &&
+            !getenv("LARECOMP_TRACE_WRITE160")) continue;
+        if ((fixes[f].fn == trace_cursor160_entry || fixes[f].fn == trace_cursor160_before ||
+             fixes[f].fn == trace_cursor160_after) && !getenv("LARECOMP_TRACE_WRITE160")) continue;
+        if ((fixes[f].fn == trace_pool160_select || fixes[f].fn == trace_pool160_release ||
+             fixes[f].fn == trace_pool160_configure) && !getenv("LARECOMP_TRACE_WRITE160")) continue;
+        if ((fixes[f].fn == fix_workspace160_enter || fixes[f].fn == fix_workspace160_leave) &&
+            !ENV("LARECOMP_FIX_WORKSPACE160")) continue;
+        if ((fixes[f].fn == trace_virtual160_create || fixes[f].fn == trace_virtual160_start ||
+             fixes[f].fn == trace_virtual160_drop || fixes[f].fn == trace_virtual160_update) &&
+            !ENV("LARECOMP_TRACE_VIRTUAL160")) continue;
         uint64_t site = MAIN_BASE + (fixes[f].addr - 0x7000000000ull);
         uint64_t alt = fixes[f].alt ? MAIN_BASE + (fixes[f].alt - 0x7000000000ull) : 0;
         uint32_t *w = (uint32_t *)(uintptr_t)site;
+        if (*w != fixes[f].word && g_codemods_active) {  // (a code mod changed that instruction: its code stays)
+            LOG("[native] fix '%s' at %llx left out: a code mod changed it\n", fixes[f].what, (unsigned long long)fixes[f].addr);
+            continue;
+        }
         if (*w != fixes[f].word) FATAL("[native] fix '%s' at %llx: %08x, not %08x\n", fixes[f].what,
                                        (unsigned long long)fixes[f].addr, *w, fixes[f].word);
         at += stub_fix((uint32_t *)(uintptr_t)at, at, site, f, *w, alt);
@@ -329,8 +765,9 @@ static void prepare_module(Module *m) {
     __builtin___clear_cache((char *)(uintptr_t)area, (char *)(uintptr_t)(area + asize));
     if (mprotect((void *)(uintptr_t)t0, tsz, PROT_READ | PROT_EXEC) || mprotect((void *)(uintptr_t)area, asize, PROT_READ | PROT_EXEC))
         FATAL("[native] %s: the code can't be made executable (errno %d)\n", m->name, errno);
-    LOG("[native] %s: %u svc, %u TLS, %u counter reads rewritten, %u fixes; stubs at %llx (%llu KB)\n", m->name, nsvc,
-        ntls, ncnt, nfixed, (unsigned long long)area, (unsigned long long)(asize >> 10));
+    LOG("[native] %s: %u svc, %u TLS, %u counter reads rewritten%s, %u rate reads, %u fixes, %u locks given acquire "
+        "ordering%s; stubs at %llx (%llu KB)\n", m->name, nsvc, ntls, ncnt, g_tick_mul ? " (scaled to 19.2 MHz)" : "", nfrq,
+        nfixed, nlock, acq ? "" : " (LARECOMP_NATIVE_LOCKS=0)", (unsigned long long)area, (unsigned long long)(asize >> 10));
 }
 
 // The HLE slots as code: slot i = movz x17, #i; b trampoline (-> native_hle_gate)
@@ -352,28 +789,20 @@ static void prepare_hle(void) {
         FATAL("[native] the HLE slots can't be made executable (errno %d)\n", errno);
 }
 
-// The Switch's tick: the counter the rewritten reads see (rt_ticks, kernel.c). The device's counter doesn't always
-// run at the Switch's 19.2 MHz (a MediaTek at 13000000 on a Xiaomi 15T: the game's timing was off), so the raw
-// counter is scaled to the Switch's tick - fixed point, no division on the hot path: ticks * g_native_tick_mul >> 32
-// = ticks * 19200000 / cntfrq (Q32: g_native_tick_mul = 19200000 * 2^32 / cntfrq; when cntfrq is 19200000, mul = 2^32
-// and the tick goes through unchanged).
-static uint64_t g_native_tick_mul = 1ull << 32;
-static uint64_t native_tick_raw(void) { uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v; }
-uint64_t native_ticks(void) { return (uint64_t)(((__uint128_t)native_tick_raw() * g_native_tick_mul) >> 32); }
-
 void native_prepare(void) {
     if (!native_on()) return;
-    uint64_t f;
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
-    g_native_tick_mul = f ? (uint64_t)(((__uint128_t)19200000ull << 32) / f) : (1ull << 32);
-    LOG("[native] the game's code runs on the CPU (counter %llu Hz%s)\n", (unsigned long long)f,
-        f == 19200000 ? ", as the Switch's" : ": NOT the Switch's 19.2 MHz - the game's timing will be off");
-    LOG("[native] tick factor applied: ticks x 19200000 / %llu Hz\n", (unsigned long long)f);
+    tick_init();
     memset(g_native_tab, 0, sizeof g_native_tab);
     for (int i = 0; i < g_nmodules; i++) prepare_module(&g_modules[i]);
     prepare_hle();
 }
 
+// The Switch's tick: the counter the rewritten reads see (rt_ticks, kernel.c)
+uint64_t native_ticks(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return g_tick_mul ? (uint64_t)(((__uint128_t)v * g_tick_mul) >> 32) : v;
+}
 #else
 #include "rt.h"
 bool native_wanted(void) { return false; }

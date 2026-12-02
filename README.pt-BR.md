@@ -2,11 +2,7 @@
 
 [English](README.md) | **Português**
 
-> [!NOTE]
-> **Aviso (até 13 de novembro de 2026):** As respostas às issues serão mais lentas nesta semana. A versão 0.3.4 é
-> uma pequena correção do ajuste de RAM; atualizações maiores seguem em espera. [Leia o comunicado](https://github.com/mamcjr/BOTWRecompAndroid/discussions/329).
-
-[![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/754-the-legend-of-zelda-breath-of-the-wild/)
+[![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/754-the-legend-of-zelda-breath-of-the-wild/) [![Discord](https://img.shields.io/badge/Discord-Mamcjr%20Ports-5865F2?logo=discord&logoColor=white)](https://discord.gg/XvfThEkx8S)
 
 Um porte de *The Legend of Zelda: Breath of the Wild* (Nintendo Switch, versões **1.0.0, 1.6.0, 1.8.2 e 1.9.0**) para
 Android. **Não é emulação do Switch**: o código do jogo pode ser recompilado em C para o celular ou, no modo nativo
@@ -18,7 +14,7 @@ O projeto parte do motor do **[LAS Recomp](https://github.com/peiikai/LASRecomp)
 > [!WARNING]
 > **Beta.** Testado principalmente em um celular (POCO F7 Ultra, Adreno 830, driver Mesa Turnip). O desempenho e a
 > compatibilidade variam entre aparelhos; espere bugs, sobretudo em GPUs ainda não testadas fisicamente. Veja as
-> [notas da 0.3.4-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.3.4-beta) e as
+> [notas da 0.5.4-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.5.4-beta) e as
 > [notas de desenvolvimento](docs/BOTW-PORT.md).
 
 ## Plataforma suportada
@@ -42,6 +38,10 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
 - **Vídeo e controles:** opção de 60 fps nas versões do jogo compatíveis e cutscenes a 60 fps experimentais,
   proporção livre da tela, resoluções interna e de saída, upscaling FSR 1 ou Snapdragon GSR 1, FXAA/SMAA, controles de
   toque e físicos e giroscópio. O app oferece escolha de driver Vulkan e opções de compatibilidade.
+- **Geração de quadros (LSFG), opcional:** a geração de quadros do Lossless Scaling com o seu próprio `Lossless.dll`
+  (Lossless Scaling para Windows, não incluído; coloque-o em `Download/`, `LSFG/` ou `Documents/Emulation/bios/`), de 2x a
+  4x, em Vídeo. O código da geração de quadros é GPL-3.0-or-later, então **um APK com ele é GPL-3.0-or-later como um
+  todo**: veja o [NOTICE.md](NOTICE.md).
 - **0.3.0:** crashes e travamentos depois de 30+ minutos nas GPUs Mali, a dissolução da viagem rápida, folhas
   surgindo no chão, as janelas do estábulo e as telas de carregamento na proporção livre, taxa de 40 / 45 fps, 30 fps
   uniformes em telas de 60 Hz, botões de toque para as flechas e o álbum, e duas opções em Compatibilidade do driver:
@@ -53,6 +53,69 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
   celulares com menos de 6 GB de RAM.
 - **0.3.4:** o perfil de economia de RAM agora é ativado automaticamente só em aparelhos com até 4 GB. Os de 6 GB
   voltam às configurações normais de texturas, buffers e cache; a opção manual continua disponível.
+- **0.4.0:** geração de quadros opcional (LSFG, com o seu próprio `Lossless.dll`), um overlay novo (compacto /
+  detalhado, com gráficos), o FPS não fica mais preso abaixo do normal depois de um menu ou de salvar, e o limite de
+  pipelines no Xclipse e em toda GPU que não é Adreno.
+- **0.4.1:** modo de pouca RAM mais rápido em aparelhos de 4 GB (Galaxy Tab A9+: de ~5 para 11-15 fps no mundo, sem
+  o chão faltando nem as letras piscando nos menus), vibração nos motores do controle ou no do celular, 30 fps quando
+  o celular esquenta demais, o jogo pausado em segundo plano, e telas 4:3 / 16:10 com faixas em vez da imagem
+  espremida.
+- **0.4.2:** mais rápido nos celulares com Turnip em que a GPU esperava pela CPU (Galaxy Tab A9+: de ~15 para ~19 fps
+  no mundo), economia de RAM escolhida em Vídeo (Automático / Ligado / Desligado) e saída Automática em 720p com a
+  economia de RAM ligada.
+- **0.4.3:** a geração de quadros pede ao Android a taxa de tela de que precisa (60 fps x 2: 120 Hz) e passa a
+  funcionar em telas rápidas que o Android deixava a 60 Hz; o menu diz quando nenhum quadro gerado cabe.
+- **0.4.4:** velocidade normal logo depois de um menu (antes ficava ~12 s mais lento depois de cada um), sem ficar
+  muito tempo a 20 fps depois de um engasgo, geração de quadros em GPUs sem descritores nulos (Mali) e um botão
+  para importar o Lossless.dll.
+- **0.4.5:** shaders liberados ao reiniciar o jogo e, na Mali e nas outras GPUs não Adreno, depois de minutos sem
+  uso (#450); FXAA e FSR 1 mais leves; relógio do modo Nativo certo nos MediaTek; o áudio auxiliar e a reverberação
+  3D do jogo (vindos do TOTKDroid).
+- **0.4.6:** a água que perdia a colisão depois de um tempo (#296), velocidade normal 1 s depois de carregar em
+  vez de 10 (#465), controles de toque escondidos por um sensor de digital (#477), sem fechar com os vídeos ou o
+  arquivo da DLC faltando ou danificado, travas mais seguras no modo Nativo na 1.0.0 / 1.6.0, filtro bilinear em
+  GPUs Mali que não o têm para alguns formatos, e pré-aquecimento de pipelines opcional.
+- **0.4.7:** o mapa e o minimapa escuros com a Economia de RAM ligada (#471 #478), a opção Vídeo > Sombras,
+  Taxa de quadros 40 / 45 pela maior taxa da tela, menos esperas por shaders (os urgentes primeiro, um cache da
+  tradução), slots de textura na Mali sem esperas, e um relatório de travamento no log (#401).
+- **0.4.8:** correções para threads do jogo que podiam esperar para sempre (esperas com prazo resistem a uma
+  mudança de hora, uma espera cancelada não parece mais uma trava obtida), um relatório de travamento que mostra
+  onde está a thread principal do jogo (#401), slots de textura sem esperas em toda GPU, e o trabalho de compute
+  na Mali encadeado sem barreiras a mais.
+- **0.4.9:** Configurações > Turnos por núcleo como no Switch (experimental, desligado), para o travamento
+  depois de alguns minutos (#401); um relatório de travamento mais completo; aspecto Livre em telas mais
+  quadradas que 16:9 (#474); e as constantes dos shaders na Mali copiadas só onde mudam.
+- **0.4.10:** uma correção para o travamento depois de alguns minutos na Mali e no driver de fábrica da
+  Qualcomm (#401): o que os shaders gravam volta para a memória do jogo palavra por palavra, sem desfazer o
+  que o próprio jogo escreveu.
+- **0.4.11:** num Adreno 6xx com 8 GB de RAM ou menos, o Automático deixa a memória do jogo fora da GPU, e o
+  jogo não fecha mais depois de alguns minutos por falta de memória na GPU (#520); um pipeline que falha por
+  falta de memória é criado de novo em vez de ficar perdido.
+- **0.4.12:** Configurações > Controles > **Eixos do giroscópio do controle**, para controles cujo giroscópio
+  informa os eixos em outra ordem (#511, #521); **Esperar a tela (FIFO)** na tela inicial, ligado por padrão no
+  Adreno 7xx, onde a imagem congelava enquanto o jogo seguia (#367); o grupo do minimapa em cima não sobe e desce
+  mais nos santuários (#261); Mali: menos mapeamentos de memória criados pelo rastreio de escrita e alvos inteiros de
+  16 / 8 bits desenhados certo; PRs #507, #537 e #480.
+- **0.4.13:** uma correção para o travamento depois de alguns minutos de luta na Mali (#401): o que os shaders gravam
+  volta para a memória do jogo palavra por palavra, sem desfazer o que o próprio jogo escreveu, agora também nas Malis
+  sem a arena de memória global; Mali: leitura direta da imagem desenhada no Automático (#549), render passes
+  clássicos nos drivers r49+ (PR #534) e texturas comprimidas decodificadas em 4 threads (PR #531).
+- **0.5.0:** amiibo (#181): um leitor virtual - com a runa amiibo ativa, toque de novo no botão da runa (ou abra o
+  menu) e escolha a figura em Configurações > Controles > amiibo; cada figura dá seus itens uma vez por dia, e os dados
+  do Lobo Link ficam salvos. Menus: as listas rolam com o dedo, e as configurações do overlay ficam recolhidas.
+- **0.5.1:** um crash com os alvos da Pedra Sheikah (Magnesis, câmera) num ator que já tinha sumido (#415, #596;
+  correção do SavageWindRecomp); o movimento dos controles Nintendo no Android (eixos, relógio, viés do giroscópio;
+  PR #545); o mapa centralizado em 16:9 em telas estreitas, opcional (PR #574); Mali: a thread de espera da GPU ligada
+  por padrão (PR #466). O código do jogo precisa ser compilado de novo uma vez.
+- **0.5.2:** mods de código (#390): mods com pasta `exefs` (patches IPS do código do jogo e módulos extras como o
+  `subsdk6`) agora funcionam, nos modos Recompilado e Nativo - por exemplo, a tradução árabe que forma o próprio texto;
+  mais um crash com os alvos da Pedra Sheikah coberto (#401). O código do jogo precisa ser compilado de novo uma vez.
+- **0.5.3:** Compatibilidade do driver > **Profundidade de 16 bits (sombras)**: D16, D32 ou D24. O Automático dos
+  Huawei Maleoon agora é D24 em vez de D32, que deixava cenas inteiras escuras (#516; o 920C da #240 recusa D16 e D32).
+- **0.5.4:** o código próprio de um mod (módulos `exefs/subsdkN`) só carrega quando você liga a nova linha dele na
+  página de Mods - módulos feitos só para o Switch, como o do BOTW Optimizer, paravam o jogo depois de Jogar (#602); o
+  crash do ator que já sumiu coberto em nove pontos, também no modo Nativo (#611, #401); os Huawei Maleoon não seguem
+  mais os caminhos da Mali (#240); correção do ADPF (#544). O código do jogo precisa ser compilado de novo uma vez.
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
   do menu de pausa pode ficar preto no driver padrão da Qualcomm; Link pode piscar no primeiro golpe no modo nativo;
   a chuva cai mais devagar que no console.
@@ -108,8 +171,8 @@ Desde a **0.2.12-beta**, enquanto você joga no mundo, os controles de toque mos
    **Configurações > Arquivos > Driver Vulkan**. Se o app informar que o driver Vulkan é antigo ao abrir, toque e
    segure o ícone do app e escolha **Escolher driver** antes de iniciar o jogo.
 
-Atualizar da 0.2.x para a 0.3.4-beta não exige recompilar o código do jogo. Os shaders são compilados novamente uma
-vez, então os primeiros minutos podem ter travadinhas. Para relatar um problema, abra uma
+Atualizar para a 0.5.4-beta exige compilar o código do jogo de novo uma vez (a tela inicial pede). Os shaders são
+compilados novamente uma vez, então os primeiros minutos podem ter travadinhas. Para relatar um problema, abra uma
 [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) com celular, GPU, driver, versão do jogo e um log de
 **Configurações > Arquivos > Salvar um arquivo de log**.
 
@@ -127,19 +190,20 @@ android/run_boot.sh 120                               # abre o jogo, log em andr
 ## Apoie o projeto
 
 O BOTWRecompAndroid é um projeto gratuito e independente. Se você gosta dele e quer apoiar seu desenvolvimento, pode
-me apoiar pelo GitHub, pelo Ko-fi, ou pelo Buy Me a Coffee. Esse apoio me ajuda a dedicar tempo à correção de bugs, à melhoria do desempenho e da
+me apoiar pelo GitHub, pelo Ko-fi, pelo Buy Me a Coffee ou via **Pix**. Esse apoio me ajuda a dedicar tempo à correção de bugs, à melhoria do desempenho e da
 compatibilidade e às próximas versões. O patrocínio é totalmente opcional: não libera recursos exclusivos nem garante
 correções específicas. Relatos de bugs, testes em outros aparelhos e contribuições também ajudam muito.
 
-A meta do mês é pagar o Claude Code Max (US$ 100/mês), a ferramenta de IA para programação que uso nos meus projetos.
-O selo abaixo mostra quanto entrou neste mês, somando todas as plataformas e os três projetos (BOTWRecompAndroid,
-TOTKDroid e LASRecompAndroid); eu atualizo à mão.
+A meta atual do projeto é adquirir um **POCO X7 Pro (US$ 455)**, um celular de teste equipado com processador MediaTek Dimensity e GPU Mali para facilitar testes locais e otimizar o desempenho dos ports (BOTWRecompAndroid, TOTKDroid, LASRecompAndroid e Swap2-Native). O selo abaixo mostra o total arrecadado somando todas as plataformas; eu atualizo à mão.
 
-[![Meta Claude Code Max](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fmamcjr%2FBOTWRecompAndroid%2Fmain%2F.github%2Fdonation-goal.json&query=%24.raised&prefix=%24&color=2EA043&logo=claude&logoColor=white&label=Meta%20Claude%20Code%20Max&suffix=%20%2F%20%24100%20este%20m%C3%AAs)](https://github.com/mamcjr/BOTWRecompAndroid/blob/main/.github/donation-goal.json)
+[![Meta POCO X7 Pro](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fmamcjr%2FBOTWRecompAndroid%2Fmain%2F.github%2Fdonation-goal.json&query=%24.raised&prefix=%24&color=2EA043&logo=xiaomi&logoColor=white&label=Meta%20POCO%20X7%20Pro&suffix=%20%2F%20%24455)](https://github.com/mamcjr/BOTWRecompAndroid/blob/main/.github/donation-goal.json)
 
 [![Patrocine no GitHub](https://img.shields.io/badge/Patrocine-no%20GitHub-EA4AAA?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/mamcjr)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-mamcjr-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/mamcjr)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-mamcjr-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/mamcjr)
+[![Pix](https://img.shields.io/badge/Pix-Chave%20Aleat%C3%B3ria-32BCAD?logo=pix&logoColor=white)](#apoie-o-projeto)
+
+> **Chave Pix (chave aleatória):** `6c326b56-6caf-4c3a-bcf7-1fa8ad2abd16`
 
 ## Créditos
 

@@ -24,25 +24,14 @@
 #include "../maxwell/shader.h"
 
 void vk_device_fault_report(void);
+#include "watchdog.h"
 #ifdef __ANDROID__
 void vk_android_load(void);  // android_driver.c: the Vulkan driver (adrenotools / system) into volk
 const char *vk_driver_rejected(void);  // (the chosen driver package the system's stood in for; "" none)
 void vk_wait_ready(void);    // device.c: until the device exists (the window's thread makes it)
-// Mali (ARM Immortalis Mali, the Mali-G720 family): the Mali GPUs (vendorID 0x13B5) - their own options are only
-// shown when it is the GPU in use (device.c)
-bool vk_mali_detected(void);
 #endif
 #define VK_CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { if (r_ == VK_ERROR_DEVICE_LOST) vk_device_fault_report(); \
     FATAL("%s failed: %d (%s:%d)\n", #x, r_, __FILE__, __LINE__); } } while (0)
-// Memory strategies (the explicit policy the backend runs on, replacing the runtime heuristics):
-//   VKM_STRATEGY_CPU_COMPAT - CPU Compatibility: no host import, no exported file (fd / dma-buf) - global memory through CPU
-//                    copies; Mali's mode to start from until the driver + capabilities validate a real import.
-//   VKM_STRATEGY_HOST_IMPORT - the guest heap imported at HEAP_BASE as GPU memory (VK_EXT_external_memory_host).
-//   VKM_STRATEGY_PLACED      - the guest heap mapped as GPU memory (VK_EXT_map_memory_placed).
-//   VKM_STRATEGY_FILE        - the guest heap through an exported file / dma-buf (VK_KHR_external_memory_fd / VK_EXT_external_memory_dma_buf).
-//   VKM_STRATEGY_AUTO        - start from VKM_STRATEGY_CPU_COMPAT (the Mali's starting mode) and move to a real strategy once the
-//                    capabilities and the driver validate it; stay on CPU Compatibility otherwise.
-enum { VKM_STRATEGY_CPU_COMPAT = 0, VKM_STRATEGY_HOST_IMPORT = 1, VKM_STRATEGY_PLACED = 2, VKM_STRATEGY_FILE = 3, VKM_STRATEGY_AUTO = 4 };
 // The most swapchain images the renderer keeps (one view and one present semaphore each): it asks for few, but drivers
 // may make more - a Mali-G57's made 12 (issue #1)
 #define VK_MAX_SWAP_IMAGES 16
@@ -53,35 +42,25 @@ typedef struct {
     VkDevice dev;
     VkQueue queue;
     uint32_t qfam;
-    VkQueueFamilyProperties qfp;    // selected queue family properties
     VmaAllocator vma;
     VkPhysicalDeviceProperties props;
     VkPipelineCache pcache;
     VkSemaphore timeline;      // value = last completed submission number
     VkCommandPool pool;        // render thread only
     bool custom_border, divisor, host_import, shader_int64;
-    // Explicit memory strategy (the policy this backend runs on; device.c / exec.c): CPU Compatibility (a Mali's
-    // fallback mode: no host import, no exported file - fd / dma-buf - and no implicit setenv, global memory through
-    // CPU copies), a real import / placed / file, or AUTO to start from CPU Compatibility and move once the driver
-    // and the capabilities validate it.
-    int mem_strategy;
+    bool lsfg_features, null_descriptors;  // (frame generation, lsfg/: what its shaders need, device.c)
     bool dyn_render;              // VK_KHR_dynamic_rendering in use; without it, classic render passes (rpcompat.c)
     bool sync2;                   // synchronization2 in use; without it, Vulkan 1.0 barriers (device.c sync1_*)
     bool eds;                     // extended dynamic state in use; without it, those states (and extended dynamic state
                                   // 2's) baked into pipelines (exec.c PipeKey.fx)
     bool eds2;                    // extended dynamic state 2 in use; without it, depth bias and primitive restart are
                                   // pipeline state (exec.c PipeKey.prim_restart)
-    bool fragment_shading_rate; // VK_KHR_fragment_shading_rate in use: a reduced fragment shading rate (exec.c post passes)
-    bool fsr_2x2;                // VK_KHR_fragment_shading_rate: the device supports a 2x2 fragment shading rate (exec.c post passes)
-    int mali_driver_major;   // the Mali driver version (VK_KHR_driver_properties driverInfo, "rNNpM") - Mali-G720 / Immortalis Gen4
-    int mali_driver_minor;   // the Mali driver version's minor part (VK_KHR_driver_properties driverInfo, "rNNpM")
-    bool texture_compression_astc_hdr; // VK_EXT_texture_compression_astc_hdr: hardware ASTC HDR decoding
-    bool shader_core_properties_available; // VK_ARM_shader_core_properties available
+    bool dyn_vi;                  // VK_EXT_vertex_input_dynamic_state in use: vertex attributes/bindings set dynamically
 #ifdef __ANDROID__
+    bool pipe_cache_ctrl;         // Vulkan 1.3 pipelineCreationCacheControl enabled for inline warm pipeline hits
     bool map_placed;              // VK_EXT_map_memory_placed: the guest heap mapped as GPU memory (exec.c vk_heap_place)
     bool mem_fd;                  // VK_KHR_external_memory_fd: the same through an exported file mapped there (vk_heap_place)
     bool mem_dmabuf;              // VK_EXT_external_memory_dma_buf: that file as a dma-buf, when the opaque one won't do
-    bool feedback_loop_layout;    // VK_EXT_attachment_feedback_loop_layout: draw reads target it writes in place (resolve_feedback)
     uint64_t placed_align;
     bool exec_stats;              // (Android, LARECOMP_SHADER_STATS=1) the compiler's statistics of each pipeline, logged
     uint32_t api;                 // the device's Vulkan version as used: 1.3, or 1.1 / 1.2 with extensions (device.c)
@@ -96,12 +75,14 @@ typedef struct {
     VkImageView sc_views[VK_MAX_SWAP_IMAGES];
 } VkG;
 extern VkG g_vk;
+void vk_shader_build_report(const char *where);
 
 // ---- rendering: dynamic rendering, or classic render passes without it (rpcompat.c)
 // colors / ds_format: the attachments' view formats (VK_FORMAT_UNDEFINED: an unused slot), as the pipelines get them
-void vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
+bool vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
                         VkSampleCountFlagBits samples);
 void vk_end_rendering(VkCommandBuffer cb);
+bool vk_rendering_active(void);
 // A render pass a pipeline is made against (VK_NULL_HANDLE with dynamic rendering: VkPipelineRenderingCreateInfo then)
 VkRenderPass vk_rp_compat(uint32_t ncolor, const VkFormat *colors, VkFormat depth, VkFormat stencil, VkSampleCountFlagBits samples);
 void vk_rp_forget_view(VkImageView v);  // (a view destroyed: the framebuffers holding it go)
@@ -137,8 +118,10 @@ typedef struct TexBackend {
     VkImageAspectFlags aspect;
     bool gpu_owned, uploaded, dynamic;
     uint64_t data_hash, sample_hash, checked_frame, full_frame;
-    uint32_t wgen;  // page write tracking generation at the last upload check (textures.c)
+    uint32_t wgen, full_wgen;  // page write tracking generations (sampled/periodic and last full-hash check)
     uint8_t skip;   // guest levels left out at the top (half-size textures on low RAM: textures.c create_image)
+    uint64_t discarded;  // (low RAM) guest bytes currently discarded via MADV_DONTNEED (0 if none; textures.c)
+    uint64_t disc_hash;  // (discarded) the full hash of its memory right after: still that one = unchanged
     bool scalable, presented;
     uint8_t rs_group;  // RS_*: which output scale its allocation follows (textures.c)
     uint64_t touched_frame, frame_cleared;
@@ -151,20 +134,17 @@ typedef struct TexBackend {
     uint8_t astc_bw, astc_bh;  // ASTC without GPU support: decoded to RGBA8 on upload (runtime/nvn/astc.c)
     bool astc_srgb;
     VkFormat bc_vf;  // (Android) a BC format the GPU lacks (Mali): decoded on upload into b->format (textures.c)
-    bool bc3_astc_ok;  // (Android) BC3 texture verified fully opaque -> can use ASTC 4x4
     struct BcShadow *bc_shadow;  // (bc_vf) drawn into through a view of the block's size: the blocks (textures.c)
     VkFormat view_alt;  // (a render target made without MUTABLE_FORMAT: textures.c rt_formats) the one other format its
     bool fixed_fmt;     // views may have - its sRGB / UNORM twin, or none
     int tp;              // runtime/nvn/texpatch.c: 0 not checked yet, -1 none, else known UI texture + 1
     uint32_t tp_gen;     // texpatch_generation() it was last uploaded with
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
-    uint64_t last_used_frame;  // VRAM budget LRU: frame when this texture was last accessed
-    uint64_t mem_size;         // VRAM budget: GPU memory size of this texture (bytes)
-    bool evicted;              // VRAM budget: set when texture was evicted, cleared on re-upload
 } TexBackend;
 
 TexBackend *vk_tex(NvnTexture *t, bool for_render);  // backend image (uploads CPU contents unless for_render)
 void vk_tex_upload_for_mips(NvnTexture *t);  // (drawn into at a level past 0: the CPU's contents first, if never uploaded)
+bool vk_tex_upload_for_load(NvnTexture *t);  // (write-back target before gpu_owned LOAD_OP_LOAD: CPU contents synced)
 VkFormat vk_format(uint32_t nvn_format);
 bool vk_format_alpha_one(uint32_t nvn_format);
 bool renderer_texture_scalable(NvnTexture *t);
@@ -177,11 +157,6 @@ VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool 
 VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uint32_t lv0, uint32_t nlv, uint32_t ly0,
                           uint32_t nly, VkComponentMapping sw, VkImageAspectFlags aspect);
 VkImageView vk_dummy_view(int textype);
-// Framegen capture is now done at end of main scene pass (vk_end_pass in exec.c)
-// VkImageView framegen_get_depth_view(void);
-// NvnTexture* framegen_get_depth_texture(void);
-// Returns the current swapchain texture being presented (for framegen clear fallback)
-NvnTexture* framegen_get_target_texture(void);
 #ifdef __ANDROID__
 // A render target view of a CPU-decoded BC texture in a format of the block's size (GPU compression): a view of its
 // shadow image (*fmt, *w x *h: that format and level extent), else VK_NULL_HANDLE. vk_bc_shadows_resolve: the blocks
@@ -190,24 +165,20 @@ NvnTexture* framegen_get_target_texture(void);
 VkImageView vk_bc_shadow_view(NvnTexture *t, const NvnTextureView *v, VkFormat *fmt, uint32_t *w, uint32_t *h);
 void vk_bc_shadows_resolve(NvnTexture *const *targets, const NvnTextureView *views, const uint8_t *has_view, int ntargets);
 #endif
+VkFormat vk_sampled_format(NvnTexture *t, const NvnTextureView *v, bool has_view);
+bool vk_format_filters_linear(VkFormat f);
+bool vk_format_is_int(VkFormat f);
+bool vk_any_format_no_linear(void);
 VkSampler vk_sampler(NvnSamplerDesc *d);
 VkSampler vk_sampler_plain(NvnSamplerDesc *d);  // (the same without depth comparison: for non-shadow lookups)
+VkSampler vk_sampler_nearest(NvnSamplerDesc *d, bool compare);
 VkSampler vk_default_sampler(bool linear);
 void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect);
 // Destruction once every submission that may use the object has completed.
-void vk_defer_image(VkImage img, VmaAllocation mem, uint64_t mem_size);
+void vk_defer_image(VkImage img, VmaAllocation mem);
 void vk_defer_view(VkImageView v);
 void vk_views_forget(TexBackend *b);  // drop (deferred) the cached views of an image being replaced
 uint64_t vk_frame_counter(void);
-// VRAM budget eviction (textures.c): call once per frame at present time, on render thread, GPU drained
-void vram_budget_evict_if_needed(void);
-// Pipeline cache (device.c): persistent shader cache in <data root>/pipeline_cache.bin
-void vk_pipeline_cache_save(void);                      // immediate save (called on pause)
-void vk_pipeline_cache_start_periodic_save(void);       // start 5-min periodic save thread
-void vk_pipeline_cache_stop_periodic_save(void);        // stop periodic save thread (joins thread)
-void vk_pipeline_cache_request_save(void);              // non-blocking save request (safe if device not ready)
-void vk_pipeline_cache_clear(void);                     // atomic clear (not cancelled by in-memory save)
-bool vk_pipeline_cache_is_compatible(void);             // check if cache file exists and is compatible
 
 // ---- shaders / pipelines (shaders.c)
 VkShaderModule vk_compile_glsl(const char *src, int stage, const char *name);  // NULL on failure (logged)
@@ -215,45 +186,28 @@ VkShaderModule vk_builtin_shader(const char *name);  // internal shaders (clear,
 
 // ---- device / window (device.c)
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);
+#ifdef __ANDROID__
+bool vk_driver_is_mali(void);
 
-// A frame's work in ms (the longest of the game's thread, the render thread and the GPU; smoothed), -1 unknown
-double vk_frame_work_ms(void);
-// Low RAM mode (vulkan/exec.c): -1 automatic (devices up to 4 GB), 1 on, 0 off; read once as the app starts
-bool vk_low_ram(void);
-
-// Benchmark accessors (exec.c)
-uint64_t vk_upload_bytes(void);
-uint64_t vk_feedback_copies(void);
-uint64_t vk_feedback_reads(void);
-uint64_t vk_inplace_breaks(void);
-uint64_t vk_pipe_binds(void);
-uint64_t vk_set_binds(void);
-uint64_t vk_cb_bytes(int which);
-uint64_t vk_cb_copied(void);
-uint64_t vk_cbwin(void);
-uint64_t vk_submissions(void);
-uint64_t vk_image_copies(void);
-uint64_t vk_buffer_copies(void);
-int vk_pss_mb(void);
-
-// Benchmark accessors (device.c)
-const char *vk_driver_version(void);
-int vk_api_version(void);
-int vk_mali_driver_major(void);
-int vk_mali_driver_minor(void);
-int vk_mem_strategy(void);
-
-bool vk_fragment_shading_rate(void);
-bool vk_astc_hdr(void);
-bool vk_maintenance5(void);
-bool vk_sync2(void);
-bool vk_dynamic_rendering(void);
-bool vk_external_memory_host(void);
-bool vk_map_memory_placed(void);
-bool vk_external_memory_fd(void);
-bool vk_external_memory_dmabuf(void);
-bool vk_feedback_loop_layout(void);
-bool vk_shader_core_properties_available(void);  // VK_ARM_shader_core_properties availability
-void vram_budget_init(void);
-uint64_t vram_reupload_after_eviction(void);
-uint64_t vram_reupload_guest_rewrite(void);
+// The game's 16-bit depth (NVN D16, format 0x32) kept as D32 or X8_D24 (textures.c depth16): 4 bytes a texel here, 2 in
+// the game's memory - converted on the way in and out (uploads, copies to and from buffers)
+static inline bool vk_depth16_wide(uint32_t nvn_format, VkFormat f) {
+    return nvn_format == 0x32 && (f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_X8_D24_UNORM_PACK32);
+}
+static inline uint32_t vk_depth16_out(uint16_t v, VkFormat f) {  // the game's value -> the wide texel
+    if (f == VK_FORMAT_X8_D24_UNORM_PACK32) return (uint32_t)(((uint64_t)v * 0xFFFFFFu + 0x7FFFu) / 0xFFFFu);
+    float d = (float)v / 65535.0f;
+    uint32_t u;
+    __builtin_memcpy(&u, &d, 4);
+    return u;
+}
+static inline uint16_t vk_depth16_in(uint32_t u, VkFormat f) {  // the wide texel -> the game's value
+    if (f == VK_FORMAT_X8_D24_UNORM_PACK32) return (uint16_t)(((uint64_t)(u & 0xFFFFFFu) * 0xFFFFu + 0x7FFFFFu) / 0xFFFFFFu);
+    float d;
+    __builtin_memcpy(&d, &u, 4);
+    if (!(d >= 0.0f)) d = 0.0f;
+    if (d > 1.0f) d = 1.0f;
+    return (uint16_t)(d * 65535.0f + 0.5f);
+}
+bool vk_slot_async_default(void);
+#endif

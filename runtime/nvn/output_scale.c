@@ -10,7 +10,8 @@
 //   .75x / .50x / .25x  of Match display
 //   Dynamic        Match display, lowered in steps while the GPU can't hold the frame rate and raised again when it
 //                  can (each change reallocates the render targets: a short hitch, so it changes rarely, with hysteresis)
-// Test overrides: LARECOMP_SCALE=<f> (the scene's height = 900 x f), LARECOMP_WIDE_TEST=<f> (forced shape).
+// Test overrides: LARECOMP_SCALE=<f> (the scene's height = 900 x f), LARECOMP_WIDE_TEST=<f> (a window of that shape -
+// its aspect over 16:9 - in the middle of the real one, as if the screen were that).
 #include <math.h>
 #include <stdlib.h>
 
@@ -18,7 +19,6 @@
 #include "../settings.h"
 #include "output_scale.h"
 #include "../framepace.h"
-#include "../platform.h"
 
 #define MAX_TEX 16384.0
 #define SCENE_LINES 900.0  // (BOTW's docked 3D scene: 1600x900)
@@ -38,7 +38,7 @@ static void dyn_update(double now, double gpu_ms) {
 #ifdef __ANDROID__
     // the frame rate it keeps: 60 with Frame rate at 60 fps, else 30 - Auto's 60 comes by itself where the GPU has room.
     // (Aiming at Auto's tries for 60 took the scale to its floor while the game stayed at 30: POCO F7 Ultra, 2026-10-25)
-    want = g_settings.fps_mode == 2 || g_settings.fps_mode == 4 ? want : g_settings.fps_mode == 3 ? 1000.0 / 20 : 1000.0 / 30;  // (45: its 22 ms)
+    want = fps_mode_now() == 2 || fps_mode_now() == 4 ? want : fps_mode_now() == 3 ? 1000.0 / 20 : 1000.0 / 30;  // (45: its 22 ms)
 #endif
     g_dyn_dt_sum += dt;
     g_dyn_n++;
@@ -73,84 +73,34 @@ static void dyn_update(double now, double gpu_ms) {
     }
 }
 
-// Thermal dynamic resolution: reduces render scale based on thermal headroom and GPU frame time.
-// Only active when g_settings.thermal_dyn_res is true and mode is RES_THERMAL_DYNAMIC.
-// Factor range: 0.7 .. 1.0 in 0.05 steps.
-// Lowers scale by 5% if headroom > 0.85 or GPU time exceeds target for 3 consecutive frames.
-// Raises back slowly (one step per ~10s of stability) when headroom < 0.7 and GPU time is under target.
-static double g_thermal_dyn = 1.0;
-static int g_thermal_dyn_over_frames = 0;  // consecutive frames GPU over target
-static double g_thermal_dyn_last_change = 0;
-static double g_thermal_dyn_probe_at = 0;
-
-static void thermal_dyn_update(double now, double gpu_ms) {
-    if (!g_settings.thermal_dyn_res) return;  // disabled by setting
-
-    double dt = g_last_t > 0 ? (now - g_last_t) * 1000.0 : 16.7;
-    g_last_t = now;
-    if (dt > 250) return;  // (loading, menus, a stall: not steady state)
-
-    double want = framepace_on() && framepace_target() > 0 ? 1000.0 / framepace_target() : 1000.0 / 30;
-#ifdef __ANDROID__
-    want = g_settings.fps_mode == 2 || g_settings.fps_mode == 4 ? want : g_settings.fps_mode == 3 ? 1000.0 / 20 : 1000.0 / 30;
-#endif
-
-    // Check thermal headroom (from PowerManager.getThermalHeadroom: 1.0 = throttling begins)
-    float headroom = plat_thermal_headroom();
-    bool thermal_hot = headroom >= 0 && headroom > 0.85f;  // > 0.85 means close to throttling
-
-    // Check GPU frame time
-    bool gpu_over = gpu_ms >= 0 && gpu_ms > want * 1.05;  // 5% over target
-    if (gpu_over) {
-        g_thermal_dyn_over_frames = fmin(g_thermal_dyn_over_frames + 1, 10);
-    } else {
-        g_thermal_dyn_over_frames = fmax(g_thermal_dyn_over_frames - 1, 0);
-    }
-    bool gpu_hot = g_thermal_dyn_over_frames >= 3;  // 3 consecutive frames over target
-
-    // Decide whether to lower or raise
-    double prev = g_thermal_dyn;
-    bool should_lower = thermal_hot || gpu_hot;
-    bool should_raise = !thermal_hot && !gpu_hot && gpu_ms >= 0 && gpu_ms < want * 0.85f;
-
-    // Minimum 10 seconds between changes to avoid oscillation
-    if (now - g_thermal_dyn_last_change < 10.0) {
-        should_lower = false;
-        should_raise = false;
-    }
-
-    if (should_lower) {
-        g_thermal_dyn = fmax(0.7, g_thermal_dyn - 0.05);  // min 70%
-        g_thermal_dyn_last_change = now;
-        g_thermal_dyn_probe_at = now + 15.0;  // wait 15s before considering raise
-        LOG("[thermal-dynres] lowering: %.2f -> %.2f (headroom %.2f, gpu_over_frames %d, gpu_ms %.1f, want %.1f)\n",
-            prev, g_thermal_dyn, headroom, g_thermal_dyn_over_frames, gpu_ms, want);
-    } else if (should_raise && now >= g_thermal_dyn_probe_at && g_thermal_dyn < 1.0) {
-        g_thermal_dyn = fmin(1.0, g_thermal_dyn + 0.05);
-        g_thermal_dyn_last_change = now;
-        g_thermal_dyn_probe_at = now + 15.0;
-        LOG("[thermal-dynres] raising: %.2f -> %.2f (headroom %.2f, gpu_ms %.1f, want %.1f)\n",
-            prev, g_thermal_dyn, headroom, gpu_ms, want);
-    }
-
-    // Round to 0.05 steps
-    g_thermal_dyn = round(g_thermal_dyn * 20) / 20;
-}
-
 double output_scale_dynamic_factor(void) { return g_dyn; }
 
-// Returns the thermal dynamic resolution factor (0.7..1.0), or 1.0 if disabled
-double output_scale_thermal_dynamic_factor(void) {
-    return g_settings.thermal_dyn_res ? g_thermal_dyn : 1.0;
-}
-
 void output_scale(double dw, double dh, bool reshape_allowed, double now, double gpu_ms, OutScale *o) {
+    if (!(dw > 0 && dh > 0 && isfinite(dw) && isfinite(dh))) {
+        *o = (OutScale){.sx = 0.1, .sy = 0.1, .scene_sx = 0.1, .scene_sy = 0.1, .shape = 1.0};
+        return;
+    }
     double fit = fmin(dw / 1920.0, dh / 1080.0);
-    static double forced = -1, wide_test = -1;
-    if (forced < 0) forced = getenv("LARECOMP_SCALE") ? atof(getenv("LARECOMP_SCALE")) : 0;
-    if (wide_test < 0) wide_test = getenv("LARECOMP_WIDE_TEST") ? atof(getenv("LARECOMP_WIDE_TEST")) : 0;
-    double shape = wide_test > 0 ? wide_test : (dw / dh) / (16.0 / 9.0);
-    bool reshape = reshape_allowed && fabs(shape - 1.0) > 0.005;
+    static bool env_init;
+    static double forced, wide_test;
+    if (!env_init) {
+        env_init = true;
+        forced = getenv("LARECOMP_SCALE") ? atof(getenv("LARECOMP_SCALE")) : 0;
+        if (!isfinite(forced) || forced <= 0) forced = 0;
+        wide_test = getenv("LARECOMP_WIDE_TEST") ? atof(getenv("LARECOMP_WIDE_TEST")) : 0;
+        if (!isfinite(wide_test) || wide_test <= 0 || wide_test > 16.0) wide_test = 0;
+    }
+    double ox = 0, oy = 0;  // (LARECOMP_WIDE_TEST: a window of that shape in the middle of the real one, as a screen)
+    if (wide_test > 0) {
+        double ww = fmin(dw, dh * 16.0 / 9.0 * wide_test), wh = ww / (16.0 / 9.0 * wide_test);
+        ox = (dw - ww) / 2, oy = (dh - wh) / 2, dw = ww, dh = wh;
+        fit = fmin(dw / 1920.0, dh / 1080.0);
+    }
+    double shape = (dw / dh) / (16.0 / 9.0);
+    // Wider than 16:9 widens the view and HUD; narrow landscape (dw >= dh: 16:10, 3:2, 4:3, unfolded Fold) fills
+    // the screen via Vert+ FOV and fitted UI when camera hooks are active. Portrait (dw < dh) and unhooked versions
+    // (1.0.0, 1.6.0: reshape_allowed false) keep a centered 16:9 image with bars.
+    bool reshape = reshape_allowed && (shape > 1.005 || (shape < 0.995 && dw >= dh));
     if (!reshape) shape = 1.0;
     // the final image: the window's resolution, in units of the Switch's 1080 lines
     double h = fmax(reshape ? dh / 1080.0 : fit, 0.1);
@@ -162,7 +112,12 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         static double env_lines = -1;
         if (env_lines < 0) env_lines = getenv("LARECOMP_OUT_LINES") ? atof(getenv("LARECOMP_OUT_LINES")) : 0;
         out_auto = env_lines <= 0 && g_settings.out_lines == OUT_AUTO;  // (Auto: 1080 lines at most)
-        double out_lines = env_lines > 0 ? env_lines : out_auto ? 1080 : g_settings.out_lines;
+        // Auto with RAM saving on (vulkan/exec.c vk_low_ram - the weak devices): 720. On a Galaxy Tab A9+ (Adreno 619,
+        // 1920x1200) the scene's upscale and the final image's passes at 1080 lines took ~23 of the frame's ~74 ms of
+        // GPU; 720 lines: 13.2 -> 14.7 fps in the world (2026-11-14)
+        extern bool vk_low_ram(void);
+        double auto_lines = vk_low_ram() ? 720 : 1080;
+        double out_lines = env_lines > 0 ? env_lines : out_auto ? auto_lines : g_settings.out_lines;
         if (out_lines > 0 && sy * 1080.0 > out_lines) { double k = out_lines / (sy * 1080.0); sx *= k; sy *= k; }
     }
     h = sy;  // (Match display below: the final image's size, which is the screen's unless Output resolution is lower)
@@ -181,7 +136,6 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         // smaller - and at most the scene's size in it: 50% on a 1440-line screen stays 720 lines, 75% is 1080)
         double base = out_auto ? h_screen * 1080.0 / SCENE_LINES : hs, share = 1.0;
         if (mode == RES_DYNAMIC) { dyn_update(now, gpu_ms); share = g_dyn; }
-        else if (mode == RES_THERMAL_DYNAMIC) { thermal_dyn_update(now, gpu_ms); share = g_thermal_dyn; }
         else if (mode == RES_Q75) share = 0.75;
         else if (mode == RES_Q25) share = 0.25;
         else if (mode == RES_Q50) share = 0.5;
@@ -194,9 +148,5 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     // where the image goes in the window: fills it when reshaped, else a fitted 16:9 box
     if (reshape) { o->vw = dw; o->vh = dh; }
     else { o->vw = 1920.0 * fit; o->vh = 1080.0 * fit; }
-    if (wide_test > 0) {
-        double f2 = fmin(dw / (1920.0 * wide_test), dh / 1080.0);
-        o->vw = 1920.0 * wide_test * f2; o->vh = 1080.0 * f2;
-    }
-    o->vx = (dw - o->vw) / 2; o->vy = (dh - o->vh) / 2;
+    o->vx = ox + (dw - o->vw) / 2; o->vy = oy + (dh - o->vh) / 2;
 }

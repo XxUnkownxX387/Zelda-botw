@@ -105,20 +105,6 @@
 BCDECDEF void bcdec_bc1(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
 BCDECDEF void bcdec_bc2(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
 BCDECDEF void bcdec_bc3(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
-
-// Check if a single BC3 block is fully opaque (all 16 alpha values == 255).
-// Returns 1 if opaque, 0 otherwise. Uses bcdec internally.
-static inline int bc3_block_is_opaque(const void* compressedBlock) {
-    unsigned char ref[64];
-    bcdec_bc3(compressedBlock, ref, 16);
-    for (int t = 0; t < 16; t++) {
-        if (ref[4 * t + 3] != 255) return 0;
-    }
-    return 1;
-}
-
-#endif /* BCDEC_HEADER_INCLUDED */
-
 #ifndef BCDEC_BC4BC5_PRECISE
 BCDECDEF void bcdec_bc4(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
 BCDECDEF void bcdec_bc5(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
@@ -131,6 +117,8 @@ BCDECDEF void bcdec_bc5_float(const void* compressedBlock, void* decompressedBlo
 BCDECDEF void bcdec_bc6h_float(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned);
 BCDECDEF void bcdec_bc6h_half(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned);
 BCDECDEF void bcdec_bc7(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
+
+#endif /* BCDEC_HEADER_INCLUDED */
 
 #ifdef BCDEC_IMPLEMENTATION
 
@@ -296,8 +284,8 @@ static void bcdec__bc4_block(const void* compressedBlock, void* decompressedBloc
     block = bcdec__getu64le(compressedBlock);
 
     if (isSigned) {
-        alpha[0] = (signed char)(block & 0xFF);
-        alpha[1] = (signed char)((block >> 8) & 0xFF);
+        alpha[0] = (char)(block & 0xFF);
+        alpha[1] = (char)((block >> 8) & 0xFF);
         if (alpha[0] < -127) alpha[0] = -127;     /* -128 clamps to -127 */
         if (alpha[1] < -127) alpha[1] = -127;     /* -128 clamps to -127 */
     } else {
@@ -355,8 +343,8 @@ static void bcdec__bc4_block_float(const void* compressedBlock, void* decompress
     decompressed = (float*)decompressedBlock;
 
     if (isSigned) {
-        alpha[0] = (float)((signed char)(block & 0xFF)) / 127.0f;
-        alpha[1] = (float)((signed char)((block >> 8) & 0xFF)) / 127.0f;
+        alpha[0] = (float)((char)(block & 0xFF)) / 127.0f;
+        alpha[1] = (float)((char)((block >> 8) & 0xFF)) / 127.0f;
         if (alpha[0] < -1.0f) alpha[0] = -1.0f;     /* -128 clamps to -127 */
         if (alpha[1] < -1.0f) alpha[1] = -1.0f;     /* -128 clamps to -127 */
     } else {
