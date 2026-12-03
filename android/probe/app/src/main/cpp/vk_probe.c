@@ -261,10 +261,9 @@ static void print_driver_info(Sb *b, Vk *v, VkPhysicalDevice pd, uint32_t device
     sb_printf(b, "  Driver Info  : %s\n", drv2.driverInfo);
     sb_printf(b, "  Conformance  : %u.%u.%u.%u\n", drv2.conformanceVersion.major, drv2.conformanceVersion.minor,
             drv2.conformanceVersion.subminor, drv2.conformanceVersion.patch);
-    sb_printf(b, "  Driver UUID  : "); 
-    for (int i = 0; i < VK_UUID_SIZE; i++) sb_printf(b, "%02x", drv2.driverUUID[i]); sb_printf(b, "\n");
+    // Device UUID from VkPhysicalDeviceIDProperties (Vulkan 1.1+)
     sb_printf(b, "  Device UUID  : "); 
-    for (int i = 0; i < VK_UUID_SIZE; i++) sb_printf(b, "%02x", id.deviceUUID[i]); sb_printf(b, "\n");
+    for (uint32_t i = 0; i < VK_UUID_SIZE; i++) sb_printf(b, "%02x", id.deviceUUID[i]); sb_printf(b, "\n");
     
     // Queue families
     uint32_t nq = 0;
@@ -352,7 +351,7 @@ void vk_probe(Sb *b, void *lib) {
     }
     if (selected < 0) selected = 0;
     
-    sb_printf(b, "=== DEVICE SELECTION (BOTW logic: first with graphics queue) ===\n");
+    sb_printf(b, "=== DEVICE SELECTION (BOTW logic: first GPU with graphics queue) ===\n");
     sb_printf(b, "Total GPUs: %u, Selected: %d\n", n, selected);
     if (selected >= 0 && (uint32_t)selected != 0) {
         sb_printf(b, "NOTE: BOTW would also pick GPU %d\n", selected);
