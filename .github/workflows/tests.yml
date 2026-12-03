@@ -59,6 +59,7 @@ jobs:
         run: |
           find android tools -name "*.sh" -type f -exec chmod +x {} +
           chmod +x android/botwrecompandroid/gradlew
+          chmod +x android/probe/gradlew
 
       - name: Build native dependencies (android/deps/build_deps.sh)
         run: ./android/deps/build_deps.sh
@@ -93,7 +94,7 @@ jobs:
             android/deps/out/lib/libzig.so
           key: deps-gen-${{ runner.os }}-${{ hashFiles('android/deps/build_gen_deps.sh') }}
           restore-keys: |
-            deps-gen-${{ runner.os }}-
+            deps-gen-${{ runner.os }}:
 
       - name: Build game-code generator deps (android/deps/build_gen_deps.sh)
         run: ./android/deps/build_gen_deps.sh
@@ -102,9 +103,13 @@ jobs:
           ANDROID_HOME: /home/runner/android-sdk
           ANDROID_NDK_LINUX: /home/runner/android-sdk/ndk/30.0.16248370
 
-      - name: Build debug APK (full)
+      - name: Build debug APK (full) — main app
         run: ./gradlew assembleDebug
         working-directory: android/botwrecompandroid
+
+      - name: Build debug APK — LSFG probe
+        run: ./gradlew assembleDebug
+        working-directory: android/probe
 
       - name: Verify APK contents (libavcodec.so + gen/python)
         run: |
@@ -154,9 +159,16 @@ jobs:
           echo "=== PREVIOUS APK BADGING: $APK ==="
           $ANDROID_HOME/build-tools/35.0.0/aapt dump badging "$APK"
 
-      - name: Upload full debug APK artifact
+      - name: Upload full debug APK artifact — main app
         uses: actions/upload-artifact@v4
         with:
           name: botwrecompandroid-debug-full
           path: android/botwrecompandroid/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Upload LSFG probe APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lsfg-probe-apk
+          path: android/probe/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
