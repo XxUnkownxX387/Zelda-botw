@@ -180,6 +180,14 @@ static int parse(const img_t *im, res_t *res, int *nres) {
     return LSFG_OK;
 }
 
+// Helper function to free allocated shader buffers on error
+static void free_loaded_modules(lsfg_modules *out, int count) {
+    for (int i = 0; i < count; i++) {
+        free(out->m[i].words);
+    }
+    out->n = 0;
+}
+
 int lsfg_dll_load(const char *path, lsfg_modules *out) {
     memset(out, 0, sizeof *out);
     uint8_t *b; size_t n; int r = read_file(path, &b, &n);
@@ -189,6 +197,7 @@ int lsfg_dll_load(const char *path, lsfg_modules *out) {
     r = parse(&im, res, &nres);
     if (!r) {
         int nid; const uint32_t *ids = ids_all(&nid);
+        int loaded = 0;
         for (int i = 0; i < nid && !r; i++) {
             const res_t *hit = NULL;
             // 1. Try FP16 SPIR-V (ID + 49)
@@ -228,10 +237,14 @@ int lsfg_dll_load(const char *path, lsfg_modules *out) {
             // renumber with the ACTUAL SPIR-V word count
             renumber(w, word_count);
             out->m[out->n++] = (lsfg_module){ids[i], (uint32_t)word_count, w};
+            loaded++;
         }
     }
     free(b);
-    if (r) lsfg_modules_free(out);
+    if (r) {
+        // Free all successfully loaded modules on error
+        free_loaded_modules(out, out->n);
+    }
     return r;
 }
 
@@ -247,16 +260,3 @@ int lsfg_dll_validate(const char *path) {
 void lsfg_modules_free(lsfg_modules *m) { for (int i = 0; i < m->n; i++) free(m->m[i].words); memset(m, 0, sizeof *m); }
 
 const lsfg_module *lsfg_module_get(const lsfg_modules *m, uint32_t id) { for (int i = 0; i < m->n; i++) if (m->m[i].id == id) return &m->m[i]; return NULL; }
-
-const char *lsfg_status_name(int s) {
-    switch (s) {
-    case LSFG_OK: return "ok";
-    case LSFG_NOT_INSTALLED: return "no Lossless.dll";
-    case LSFG_UNREADABLE: return "Lossless.dll cannot be read";
-    case LSFG_NO_PERMISSION: return "Android doesn't let the app open it (no All files access): import it with the button below, or allow BOTWRecompAndroid All files access in Android's settings";
-    case LSFG_NOT_PE: return "not a Windows DLL (PE image)";
-    case LSFG_MISSING_SHADERS: return "the DLL lacks the frame generation shaders (another Lossless Scaling version?)";
-    case LSFG_TRANSLATION_FAILED: return "a shader could not be taken over";
-    default: return "unknown";
-    }
-}
