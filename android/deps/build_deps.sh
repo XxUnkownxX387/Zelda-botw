@@ -73,10 +73,10 @@ if [ ! -f "$P/volk/volk.c" ]; then
 fi
 
 # pe-parse: PE file parsing for Lossless.dll shader extraction
-if [ ! -f "$P/include/pe-parse/parse.h" ]; then
+if [ ! -f "$P/include/parser-library/parse.h" ]; then
     unpack pe-parse-v1.1.0.tar.gz pe-parse
-    mkdir -p "$P/include/pe-parse"
-    cp -r "$W/pe-parse/include/pe-parse" "$P/include/"
+    mkdir -p "$P/include/parser-library"
+    cp -r "$W/pe-parse/pe-parser-library/include/parser-library" "$P/include/"
 fi
 
 # dxvk (dxbc): DXBC to SPIR-V shader translation for LSFG
