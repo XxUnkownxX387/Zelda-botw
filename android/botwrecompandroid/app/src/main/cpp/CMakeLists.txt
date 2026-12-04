@@ -73,7 +73,8 @@ target_include_directories(main PRIVATE ${CMAKE_BINARY_DIR}/benchmark)
 
 target_include_directories(main PRIVATE ${R}/runtime ${R}/runtime/nvn ${IMGUI} ${IMGUI}/backends ${DEPS}/include
                            ${DEPS}/volk ${BOTW_GEN_DIR} ${R}/third_party/smaa/Textures ${R}/android/common
-                           ${DEPS}/include/parser-library ${DEPS}/include/dxbc ${DEPS}/include/dxvk ${DEPS}/include/spirv)
+                           ${DEPS}/include/parser-library ${DEPS}/include/dxbc ${DEPS}/include/dxvk ${DEPS}/include/spirv
+                           ${DEPS}/include/util)
 target_compile_definitions(main PRIVATE
     VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR IMGUI_IMPL_VULKAN_USE_VOLK   # Vulkan from the loaded driver (volk)
     VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
