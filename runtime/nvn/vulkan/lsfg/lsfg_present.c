@@ -57,16 +57,32 @@ static void unavailable(const char *why) {
 // without All files access and then refuses to open it: the menu said "no Lossless.dll" beside the file's own path,
 // #437 #385 #428), so the state says why.
 static int g_dll_relook, g_dll_reload;  // (an import: look again, and load again if it had failed)
+static char g_imported_dll_path[512] = {0};  // path set by Java after import
+
 const char *vk_fg_dll_path(void) {
     static char found[512];
     static int looked;
     if (__atomic_exchange_n(&g_dll_relook, 0, __ATOMIC_ACQ_REL)) looked = 0, found[0] = 0;
     if (looked) return found[0] ? found : NULL;
     looked = 1;
+
+    // 1. Path set by Java after successful import (highest priority)
+    if (g_imported_dll_path[0]) {
+        struct stat sb;
+        if (stat(g_imported_dll_path, &sb) == 0 && sb.st_size > 0) {
+            FILE *f = fopen(g_imported_dll_path, "rb");
+            if (f) { fclose(f); snprintf(found, sizeof found, "%s", g_imported_dll_path); return found; }
+        }
+    }
+
+    // 2. Environment variable override
     const char *e = getenv("LARECOMP_LSFG_DLL");
     if (e && *e) { snprintf(found, sizeof found, "%s", e); return found; }
+
+    // 3. Known locations (release package, debug package, common user locations)
     static const char *const places[] = {
         "/storage/emulated/0/Android/data/com.botwrecomp.android/files/Lossless.dll",
+        "/storage/emulated/0/Android/data/com.botwrecomp.android.test/files/Lossless.dll",
         "/storage/emulated/0/Documents/Emulation/bios/Lossless.dll",
         "/storage/emulated/0/Switch2/Lossless.dll",
         "/storage/emulated/0/LSFG/Lossless.dll",
@@ -86,7 +102,12 @@ const char *vk_fg_dll_path(void) {
 }
 
 // After Video > Frame generation > Import Lossless.dll put a copy in the app's files (ui/launcher.mm)
-void vk_fg_dll_imported(void) {
+// Called from Java with the absolute path of the imported DLL.
+void vk_fg_dll_imported(const char *path) {
+    if (path && *path) {
+        snprintf(g_imported_dll_path, sizeof g_imported_dll_path, "%s", path);
+        LOG("[lsfg] DLL import path recorded: %s\n", g_imported_dll_path);
+    }
     __atomic_store_n(&g_dll_relook, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&g_dll_reload, 1, __ATOMIC_RELEASE);
 }

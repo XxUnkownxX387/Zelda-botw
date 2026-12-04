@@ -174,7 +174,16 @@ static int parse(const img_t *im, res_t *res, int *nres) {
     int nid; const uint32_t *ids = ids_all(&nid);
     for (int i = 0; i < nid; i++) {
         int hit = 0;
-        for (int j = 0; j < *nres && !hit; j++) if (res[j].id == ids[i] + LSFG_NATIVE_FP16_OFFSET && is_spirv(res[j].p, res[j].n)) hit = 1;
+        for (int j = 0; j < *nres && !hit; j++) {
+            // Accept native FP16 SPIR-V at ID + 49
+            if (res[j].id == ids[i] + LSFG_NATIVE_FP16_OFFSET && is_spirv(res[j].p, res[j].n)) {
+                hit = 1;
+            }
+            // Also accept DXBC at base ID (will be translated to SPIR-V later)
+            else if (res[j].id == ids[i] && !is_spirv(res[j].p, res[j].n)) {
+                hit = 1;
+            }
+        }
         if (!hit) return LSFG_MISSING_SHADERS;
     }
     return LSFG_OK;

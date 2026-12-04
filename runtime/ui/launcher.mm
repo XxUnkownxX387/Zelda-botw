@@ -623,7 +623,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidAc
     else if (result == 1) msg[0] = 0;
     else snprintf(msg, sizeof msg, tr("That didn't work: %s"), d.c_str());
     fprintf(stderr, "[lsfg] import: %s\n", result == 0 ? d.c_str() : result == 1 ? "cancelled" : msg);
-    if (result == 0) vk_fg_dll_imported();
+    if (result == 0) vk_fg_dll_imported(d.c_str());
     pthread_mutex_lock(&g_lock);
     g_lsfg_msg = msg;
     pthread_mutex_unlock(&g_lock);
