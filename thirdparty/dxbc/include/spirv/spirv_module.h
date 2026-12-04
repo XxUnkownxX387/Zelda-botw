@@ -1336,6 +1336,8 @@ namespace dxvk {
             std::unordered_set<uint32_t>& reachableBlocks,
             std::unordered_set<uint32_t>& mergeBlocks);
 
+    static constexpr double pi = 3.14159265358979323846;
+
     static constexpr double sincosTaylorFactor(uint32_t power) {
       double result = 1.0;
 
