@@ -19,26 +19,16 @@ message(STATUS "GAMELIB_ID ${GAMELIB_ID}")
 
 add_subdirectory(${R}/third_party/libadrenotools ${CMAKE_BINARY_DIR}/adrenotools)
 
+# pe-parse: PE file parsing for Lossless.dll shader extraction
+add_subdirectory(${R}/third_party/pe-parse/pe-parser-library ${CMAKE_BINARY_DIR}/pe-parse)
+
+# dxbc (dxvk): DXBC to SPIR-V shader translation for LSFG
+add_subdirectory(${R}/third_party/dxbc ${CMAKE_BINARY_DIR}/dxbc)
+
 add_library(SDL3 SHARED IMPORTED)
 set_target_properties(SDL3 PROPERTIES IMPORTED_LOCATION ${DEPS}/lib/libSDL3.so)
 add_library(shaderc_shared SHARED IMPORTED)
 set_target_properties(shaderc_shared PROPERTIES IMPORTED_LOCATION ${DEPS}/lib/libshaderc_shared.so)
-add_library(dxbc STATIC IMPORTED)
-set_target_properties(dxbc PROPERTIES IMPORTED_LOCATION ${DEPS}/lib/libdxbc.a)
-
-# pe-parse headers
-if(EXISTS ${DEPS}/include/parser-library/parse.h)
-    message(STATUS "pe-parse found at ${DEPS}/include/parser-library")
-else()
-    message(WARNING "pe-parse not found at ${DEPS}/include/parser-library/parse.h")
-endif()
-
-# dxbc headers
-if(EXISTS ${DEPS}/include/dxbc/dxbc_module.h)
-    message(STATUS "dxbc (dxvk) found at ${DEPS}/include/dxbc")
-else()
-    message(WARNING "dxbc not found at ${DEPS}/include/dxbc/dxbc_module.h")
-endif()
 
 file(GLOB RT_SRC CONFIGURE_DEPENDS ${R}/runtime/*.c ${R}/runtime/hle/*.c ${R}/runtime/services/*.c ${R}/runtime/nvn/*.c
      ${R}/runtime/nvn/maxwell/*.c)
@@ -82,7 +72,7 @@ target_include_directories(main PRIVATE ${CMAKE_BINARY_DIR}/benchmark)
 
 target_include_directories(main PRIVATE ${R}/runtime ${R}/runtime/nvn ${IMGUI} ${IMGUI}/backends ${DEPS}/include
                            ${DEPS}/volk ${BOTW_GEN_DIR} ${R}/third_party/smaa/Textures ${R}/android/common
-                           ${DEPS}/include/parser-library ${DEPS}/include/dxbc ${DEPS}/include/dxvk ${DEPS}/include/spirv)
+                           ${CMAKE_CURRENT_BINARY_DIR}/pe-parse/include ${CMAKE_CURRENT_BINARY_DIR}/dxbc/include)
 target_compile_definitions(main PRIVATE
     VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR IMGUI_IMPL_VULKAN_USE_VOLK   # Vulkan from the loaded driver (volk)
     VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
@@ -95,7 +85,7 @@ endif()
 # game thread's time
 target_compile_options(main PRIVATE -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Wno-format  # (as on Linux: %llx for uint64_t)
     $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
-target_link_libraries(main PRIVATE SDL3 shaderc_shared adrenotools dxbc android log dl m)
+target_link_libraries(main PRIVATE SDL3 shaderc_shared adrenotools pe-parse dxbc android log dl m)
 # (runtime/hle.h, ipc.h, main.c: tables in named sections found through __start_ / __stop_ symbols)
 target_link_options(main PRIVATE -Wl,-z,nostart-stop-gc)
 
