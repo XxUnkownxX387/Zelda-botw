@@ -5,7 +5,7 @@
 #   Vulkan-Headers, Vulkan Memory Allocator and volk (the Vulkan functions come from the driver adrenotools loads),
 #   and the DejaVu Sans font.
 #   pe-parse: PE file parsing for Lossless.dll shader extraction
-#   dxbc (dxvk): DXBC to SPIR-V shader translation for LSFG frame generation
+#   dxbc (from BloodFrame/dxvk): DXBC to SPIR-V shader translation for LSFG frame generation
 # FFmpeg is not here yet (docs/las/ANDROID-PORT.md, Fase 2).
 # Runs in Git Bash on Windows (or any bash) with the Android SDK's NDK and CMake; each part is skipped when its output
 # exists (delete out/ to redo).
@@ -48,8 +48,6 @@ fetch https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_3
       fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7 dejavu-fonts-ttf-2.37.tar.bz2
 fetch https://github.com/trailofbits/pe-parse/archive/refs/tags/v1.1.0.tar.gz \
       313a403b7262a9987daaf5ae433ab2c73f2f0a1a5b808537e5c430e987bb3b91 pe-parse-v1.1.0.tar.gz
-fetch https://github.com/doitsujin/dxvk/archive/refs/tags/v2.6.1.tar.gz \
-      5910f74c79e0c519cb7749bd583b4676f2060b521828ff4696448beafa34e8f9 dxvk-v2.6.1.tar.gz
 
 # DejaVu Sans: the system font substitute when the player hasn't imported the Switch's (runtime/hle/pl.c; the one
 # Linux uses - Android's Roboto lacks glyphs the game asks for)
@@ -79,17 +77,16 @@ if [ ! -f "$P/include/parser-library/parse.h" ]; then
     cp -r "$W/pe-parse/pe-parser-library/include/parser-library" "$P/include/"
 fi
 
-# dxvk (dxbc): DXBC to SPIR-V shader translation for LSFG
-# dxvk v2.6.1 has dxbc at src/dxbc/ (not thirdparty/dxbc/)
+# dxbc (from BloodFrame/dxvk): DXBC to SPIR-V shader translation for LSFG
+# Use the local thirdparty/dxbc which has CMakeLists.txt
 if [ ! -f "$P/include/dxbc/dxbc_module.h" ]; then
-    unpack dxvk-v2.6.1.tar.gz dxvk
-    "$CMAKE" -S "$W/dxvk/src/dxbc" -B "$W/dxvk/build" "${ANDROID_CMAKE[@]}" -DBUILD_SHARED_LIBS=OFF
-    "$CMAKE" --build "$W/dxvk/build" -j"$JOBS"
+    "$CMAKE" -S "$D/../../thirdparty/dxbc" -B "$W/dxbc/build" "${ANDROID_CMAKE[@]}" -DBUILD_SHARED_LIBS=OFF
+    "$CMAKE" --build "$W/dxbc/build" -j"$JOBS"
     mkdir -p "$P/include/dxbc" "$P/include/spirv" "$P/include/dxvk"
-    cp -r "$W/dxvk/src/dxbc/include/dxbc" "$P/include/"
-    cp -r "$W/dxvk/src/spirv/include/spirv" "$P/include/" 2>/dev/null || true
-    cp -r "$W/dxvk/include/dxvk" "$P/include/" 2>/dev/null || true
-    cp "$W/dxvk/build/libdxbc.a" "$P/lib/libdxbc.a"
+    cp -r "$D/../../thirdparty/dxbc/include/dxbc" "$P/include/"
+    cp -r "$D/../../thirdparty/dxbc/include/spirv" "$P/include/" 2>/dev/null || true
+    cp -r "$D/../../thirdparty/dxbc/include/dxvk" "$P/include/" 2>/dev/null || true
+    cp "$W/dxbc/build/libdxbc.a" "$P/lib/libdxbc.a"
 fi
 
 # SDL3: the shared library and the Java side of the same version (org.libsdl.app, compiled into the app)
