@@ -34,6 +34,36 @@
 #define RESOURCE_TYPE_RCDATA 10
 #define SPIRV_MAGIC 0x07230203u
 
+// Forward declaration of the C API for DXBC→SPIR-V translation
+// This is implemented in android/deps/src/translate_capi.cpp
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct translate_context_t translate_context_t;
+
+typedef struct {
+    uint32_t* words;
+    size_t word_count;
+    int error;
+} translate_result_t;
+
+#define TRANSLATE_OK 0
+#define TRANSLATE_ERR_INVALID_INPUT -1
+#define TRANSLATE_ERR_PARSE_FAILED -2
+#define TRANSLATE_ERR_COMPILE_FAILED -3
+#define TRANSLATE_ERR_OOM -4
+#define TRANSLATE_ERR_UNKNOWN -5
+
+// One-shot translation without persistent context (for lsfg_dll_load)
+translate_result_t translate_dxbc_to_spirv(const uint8_t* dxbc_data, size_t dxbc_size);
+void translate_free_words(uint32_t* words);
+const char* translate_get_last_error(void);
+
+#ifdef __cplusplus
+}
+#endif
+
 typedef struct { const uint8_t *p; size_t n; } img_t;
 typedef struct { uint32_t va, vsize, raw, rsize; } section_t;
 
@@ -56,7 +86,6 @@ static size_t rva_to_off(const section_t *s, int ns, uint32_t rva, int *ok) {
     *ok = 0; return 0;
 }
 
-// The RCDATA leaves by name ID: found[id] = the first language's data
 typedef struct { uint32_t id; const uint8_t *p; size_t n; } res_t;
 static int res_dir(const img_t *im, size_t dir, uint32_t (*ent)[2], int max) {
     uint16_t nn, ni; if (!rd16(im, dir + RESOURCE_NAMED_COUNT_OFFSET, &nn) || !rd16(im, dir + RESOURCE_ID_COUNT_OFFSET, &ni)) return -1;
@@ -89,13 +118,12 @@ static int collect_rcdata(const img_t *im, const section_t *sec, int ns, size_t 
 
 static int is_spirv(const uint8_t *p, size_t n) { uint32_t m; if (n < 20 || n % 4) return 0; memcpy(&m, p, 4); return m == SPIRV_MAGIC; }
 
-// The bindings in (set, binding) order become 0, 1, 2, ...: each pass's set layout is the list of its descriptors in that order (lsfg_chain.c)
 typedef struct { uint32_t set, binding; size_t lit; } slot_t;
 static int slot_cmp(const void *a, const void *b) {
     const slot_t *x = a, *y = b;
     if (x->set != y->set) return x->set < y->set ? -1 : 1;
     if (x->binding != y->binding) return x->binding < y->binding ? -1 : 1;
-    return x->lit < y->lit ? -1 : x->lit > y->lit;   // stable
+    return x->lit < y->lit ? -1 : x->lit > y->lit;
 }
 static void renumber(uint32_t *w, size_t nw) {
     enum { MAXS = 256 };
@@ -104,10 +132,10 @@ static void renumber(uint32_t *w, size_t nw) {
     for (size_t o = 5; o + 1 <= nw;) {
         uint32_t len = w[o] >> 16, op = w[o] & 0xffff;
         if (!len || o + len > nw) return;
-        if (op == 54) break;   // OpFunction: no decorations after it
-        if (op == 71 && len >= 4) {   // OpDecorate
-            if (w[o + 2] == 34 && nsets < MAXS) { sets[nsets].id = w[o + 1]; sets[nsets++].set = w[o + 3]; }   // DescriptorSet
-            else if (w[o + 2] == 33 && n < MAXS) s[n++] = (slot_t){0, w[o + 3], o + 3};                         // Binding
+        if (op == 54) break;
+        if (op == 71 && len >= 4) {
+            if (w[o + 2] == 34 && nsets < MAXS) { sets[nsets].id = w[o + 1]; sets[nsets++].set = w[o + 3]; }
+            else if (w[o + 2] == 33 && n < MAXS) s[n++] = (slot_t){0, w[o + 3], o + 3};
         }
         o += len;
     }
@@ -163,12 +191,43 @@ int lsfg_dll_load(const char *path, lsfg_modules *out) {
         int nid; const uint32_t *ids = ids_all(&nid);
         for (int i = 0; i < nid && !r; i++) {
             const res_t *hit = NULL;
-            for (int j = 0; j < nres && !hit; j++) if (res[j].id == ids[i] + LSFG_NATIVE_FP16_OFFSET) hit = &res[j];
-            uint32_t *w = hit ? malloc(hit->n) : NULL;
+            // 1. Try FP16 SPIR-V (ID + 49)
+            for (int j = 0; j < nres && !hit; j++) 
+                if (res[j].id == ids[i] + LSFG_NATIVE_FP16_OFFSET && is_spirv(res[j].p, res[j].n)) 
+                    hit = &res[j];
+            
+            // 2. Fallback: standard DXBC (base ID)
+            if (!hit) {
+                for (int j = 0; j < nres && !hit; j++) 
+                    if (res[j].id == ids[i] && !is_spirv(res[j].p, res[j].n)) // DXBC
+                        hit = &res[j];
+            }
+            
+            uint32_t *w = NULL;
+            size_t word_count = 0;
+            if (hit) {
+                if (is_spirv(hit->p, hit->n)) {
+                    // Native FP16 SPIR-V found - use directly
+                    w = (uint32_t*)malloc(hit->n);
+                    if (w) {
+                        memcpy(w, hit->p, hit->n);
+                        word_count = hit->n / 4;
+                    }
+                } else {
+                    // DXBC found - translate to SPIR-V
+                    translate_result_t tr = translate_dxbc_to_spirv(hit->p, hit->n);
+                    if (tr.error == TRANSLATE_OK) {
+                        w = tr.words;  // Ownership transferred - we own the buffer now
+                        word_count = tr.word_count;
+                    }
+                }
+            }
+            
             if (!w) { r = LSFG_TRANSLATION_FAILED; break; }
-            memcpy(w, hit->p, hit->n);
-            renumber(w, hit->n / 4);
-            out->m[out->n++] = (lsfg_module){ids[i], (uint32_t)(hit->n / 4), w};
+            
+            // renumber with the ACTUAL SPIR-V word count
+            renumber(w, word_count);
+            out->m[out->n++] = (lsfg_module){ids[i], (uint32_t)word_count, w};
         }
     }
     free(b);
