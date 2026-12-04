@@ -604,7 +604,7 @@ void launcher_restart_app(void) {
 
 // Video > Frame generation > Import Lossless.dll: the system's file picker, a copy into the app's files
 // (BOTWRecompAndroidActivity importLsfgDll), then nativeLsfgImported - the result for the menu
-extern "C" void vk_fg_dll_imported(void);  // (vulkan/lsfg/lsfg_present.c)
+extern "C" void vk_fg_dll_imported(const char *path);  // (vulkan/lsfg/lsfg_present.c)
 static std::string g_lsfg_msg;  // (g_lock)
 void launcher_pick_lsfg_dll(void) { android_call("pickLsfgDll"); }
 std::string launcher_lsfg_import_msg(void) {
