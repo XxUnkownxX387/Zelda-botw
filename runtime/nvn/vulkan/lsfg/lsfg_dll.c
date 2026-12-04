@@ -260,3 +260,16 @@ int lsfg_dll_validate(const char *path) {
 void lsfg_modules_free(lsfg_modules *m) { for (int i = 0; i < m->n; i++) free(m->m[i].words); memset(m, 0, sizeof *m); }
 
 const lsfg_module *lsfg_module_get(const lsfg_modules *m, uint32_t id) { for (int i = 0; i < m->n; i++) if (m->m[i].id == id) return &m->m[i]; return NULL; }
+
+const char *lsfg_status_name(int status) {
+    switch (status) {
+        case LSFG_OK:                   return "OK";
+        case LSFG_NOT_INSTALLED:        return "Lossless.dll not found";
+        case LSFG_UNREADABLE:           return "cannot read file";
+        case LSFG_NOT_PE:               return "not a valid PE file";
+        case LSFG_MISSING_SHADERS:      return "required shaders missing from DLL";
+        case LSFG_TRANSLATION_FAILED:   return "shader translation to SPIR-V failed";
+        case LSFG_NO_PERMISSION:        return "permission denied reading file";
+        default:                        return "unknown error";
+    }
+}
