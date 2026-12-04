@@ -157,7 +157,7 @@ val prepareBotwRecompAndroid by tasks.registering {
             g.resolve("python/lib").copyRecursively(a.resolve("python/lib"), overwrite = true)
             g.resolve("site").copyRecursively(a.resolve("site"), overwrite = true)
             g.resolve("zig/lib").copyRecursively(a.resolve("zig/lib"), overwrite = true)
-            for (n in listOf("gen.py", "lifter.py", "analyze.py", "nso.py", "passes.py", "tools/patches.py", "tools/simd_c.py"))
+            for (n in listOf("gen.py", "lifter.py", "analyze.py", "nso.py", "passes.py", "patches.py", "simd_c.py"))
                 repo.resolve("tools/$n").copyTo(a.resolve("tools/$n"), overwrite = true)
             for (n in listOf("cpu.h", "simd.h", "simd_fp.h", "gamelib.h"))
                 repo.resolve("runtime/$n").copyTo(a.resolve("gamelib-src/$n"), overwrite = true)
@@ -169,7 +169,7 @@ val prepareBotwRecompAndroid by tasks.registering {
             val digest = MessageDigest.getInstance("SHA-256")
             val buffer = ByteArray(65536)
             for (f in a.walkTopDown().filter { it.isFile }.sortedBy { it.relativeTo(a).invariantSeparatorsPath }) {
-                digest.update(f.relativeTo(a).invariantSeparatorsPath.toByteArray(Charsets.UTF_8))
+                digest.update(f.relativeTo(a).invariantSeparatorsPath.toByteArray(Charsets.US_ASCII))
                 digest.update(0.toByte())
                 digest.update(f.length().toString().toByteArray(Charsets.US_ASCII))
                 digest.update(0.toByte())
