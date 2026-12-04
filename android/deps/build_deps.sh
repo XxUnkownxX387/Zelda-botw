@@ -80,14 +80,15 @@ if [ ! -f "$P/include/parser-library/parse.h" ]; then
 fi
 
 # dxvk (dxbc): DXBC to SPIR-V shader translation for LSFG
+# dxvk v2.6.1 has dxbc at src/dxbc/ (not thirdparty/dxbc/)
 if [ ! -f "$P/include/dxbc/dxbc_module.h" ]; then
     unpack dxvk-v2.6.1.tar.gz dxvk
-    "$CMAKE" -S "$W/dxvk/thirdparty/dxbc" -B "$W/dxvk/build" "${ANDROID_CMAKE[@]}" -DBUILD_SHARED_LIBS=OFF
+    "$CMAKE" -S "$W/dxvk/src/dxbc" -B "$W/dxvk/build" "${ANDROID_CMAKE[@]}" -DBUILD_SHARED_LIBS=OFF
     "$CMAKE" --build "$W/dxvk/build" -j"$JOBS"
     mkdir -p "$P/include/dxbc" "$P/include/spirv" "$P/include/dxvk"
-    cp -r "$W/dxvk/thirdparty/dxbc/include/dxbc" "$P/include/"
-    cp -r "$W/dxvk/thirdparty/dxbc/include/spirv" "$P/include/"
-    cp -r "$W/dxvk/include/dxvk" "$P/include/"
+    cp -r "$W/dxvk/src/dxbc/include/dxbc" "$P/include/"
+    cp -r "$W/dxvk/src/spirv/include/spirv" "$P/include/" 2>/dev/null || true
+    cp -r "$W/dxvk/include/dxvk" "$P/include/" 2>/dev/null || true
     cp "$W/dxvk/build/libdxbc.a" "$P/lib/libdxbc.a"
 fi
 
