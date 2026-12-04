@@ -91,6 +91,7 @@ if [ ! -f "$P/include/dxbc/dxbc_module.h" ]; then
     cp -r "$D/../../thirdparty/dxbc/include/dxbc" "$P/include/"
     cp -r "$D/../../thirdparty/dxbc/include/spirv" "$P/include/" 2>/dev/null || true
     cp -r "$D/../../thirdparty/dxbc/include/dxvk" "$P/include/" 2>/dev/null || true
+    cp -r "$D/../../thirdparty/dxbc/include/util" "$P/include/" 2>/dev/null || true
     cp "$W/dxbc/build/libdxbc.a" "$P/lib/libdxbc.a"
 fi
 
