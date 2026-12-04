@@ -47,9 +47,9 @@ fetch https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.350.1.tar.gz
 fetch https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2 \
       fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7 dejavu-fonts-ttf-2.37.tar.bz2
 fetch https://github.com/trailofbits/pe-parse/archive/refs/tags/v1.1.0.tar.gz \
-      5c5e8b7c8a2b3d4e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2 pe-parse-v1.1.0.tar.gz
+      313a403b7262a9987daaf5ae433ab2c73f2f0a1a5b808537e5c430e987bb3b91 pe-parse-v1.1.0.tar.gz
 fetch https://github.com/doitsujin/dxvk/archive/refs/tags/v2.6.1.tar.gz \
-      3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b dxvk-v2.6.1.tar.gz
+      5910f74c79e0c519cb7749bd583b4676f2060b521828ff4696448beafa34e8f9 dxvk-v2.6.1.tar.gz
 
 # DejaVu Sans: the system font substitute when the player hasn't imported the Switch's (runtime/hle/pl.c; the one
 # Linux uses - Android's Roboto lacks glyphs the game asks for)
