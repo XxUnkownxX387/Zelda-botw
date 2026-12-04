@@ -79,7 +79,7 @@ if [ ! -f "$P/lib/libpe-parse.a" ]; then
     "$CMAKE" --build "$W/pe-parse/build" -j"$JOBS"
     mkdir -p "$P/include/parser-library"
     cp -r "$W/pe-parse/pe-parser-library/include/parser-library" "$P/include/"
-    cp "$W/pe-parse/build/libpe-parse.a" "$P/lib/libpe-parse.a"
+    cp "$W/pe-parse/build/libpe-parser-library.a" "$P/lib/libpe-parse.a"
 fi
 
 # dxbc (from BloodFrame/dxvk): DXBC to SPIR-V shader translation for LSFG
