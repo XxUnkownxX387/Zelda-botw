@@ -94,6 +94,12 @@ if [ ! -f "$P/include/dxbc/dxbc_module.h" ]; then
     cp "$W/dxbc/build/libdxbc.a" "$P/lib/libdxbc.a"
 fi
 
+# Also copy dxvk util headers needed by dxbc
+if [ ! -f "$P/include/util/util_math.h" ]; then
+    mkdir -p "$P/include/util"
+    cp -r "$D/../../thirdparty/dxbc/include/util" "$P/include/" 2>/dev/null || true
+fi
+
 # SDL3: the shared library and the Java side of the same version (org.libsdl.app, compiled into the app)
 if [ ! -f "$P/lib/libSDL3.so" ]; then
     unpack SDL3-3.4.16.tar.gz sdl
