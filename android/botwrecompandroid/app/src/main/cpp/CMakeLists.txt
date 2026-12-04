@@ -19,16 +19,14 @@ message(STATUS "GAMELIB_ID ${GAMELIB_ID}")
 
 add_subdirectory(${R}/third_party/libadrenotools ${CMAKE_BINARY_DIR}/adrenotools)
 
-# pe-parse: PE file parsing for Lossless.dll shader extraction
-add_subdirectory(${R}/third_party/pe-parse/pe-parser-library ${CMAKE_BINARY_DIR}/pe-parse)
-
-# dxbc (dxvk): DXBC to SPIR-V shader translation for LSFG
-add_subdirectory(${R}/third_party/dxbc ${CMAKE_BINARY_DIR}/dxbc)
-
 add_library(SDL3 SHARED IMPORTED)
 set_target_properties(SDL3 PROPERTIES IMPORTED_LOCATION ${DEPS}/lib/libSDL3.so)
 add_library(shaderc_shared SHARED IMPORTED)
 set_target_properties(shaderc_shared PROPERTIES IMPORTED_LOCATION ${DEPS}/lib/libshaderc_shared.so)
+add_library(pe-parse STATIC IMPORTED)
+set_target_properties(pe-parse PROPERTIES IMPORTED_LOCATION ${DEPS}/lib/libpe-parse.a)
+add_library(dxbc STATIC IMPORTED)
+set_target_properties(dxbc PROPERTIES IMPORTED_LOCATION ${DEPS}/lib/libdxbc.a)
 
 file(GLOB RT_SRC CONFIGURE_DEPENDS ${R}/runtime/*.c ${R}/runtime/hle/*.c ${R}/runtime/services/*.c ${R}/runtime/nvn/*.c
      ${R}/runtime/nvn/maxwell/*.c)
@@ -72,7 +70,7 @@ target_include_directories(main PRIVATE ${CMAKE_BINARY_DIR}/benchmark)
 
 target_include_directories(main PRIVATE ${R}/runtime ${R}/runtime/nvn ${IMGUI} ${IMGUI}/backends ${DEPS}/include
                            ${DEPS}/volk ${BOTW_GEN_DIR} ${R}/third_party/smaa/Textures ${R}/android/common
-                           ${CMAKE_CURRENT_BINARY_DIR}/pe-parse/include ${CMAKE_CURRENT_BINARY_DIR}/dxbc/include)
+                           ${DEPS}/include/parser-library ${DEPS}/include/dxbc ${DEPS}/include/dxvk ${DEPS}/include/spirv)
 target_compile_definitions(main PRIVATE
     VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR IMGUI_IMPL_VULKAN_USE_VOLK   # Vulkan from the loaded driver (volk)
     VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)

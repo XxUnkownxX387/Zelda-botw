@@ -4,6 +4,8 @@
 #   SDL3 (shared, plus its Java glue), shaderc (one shared library, glslang and SPIRV-Tools inside), and the headers
 #   Vulkan-Headers, Vulkan Memory Allocator and volk (the Vulkan functions come from the driver adrenotools loads),
 #   and the DejaVu Sans font.
+#   pe-parse: PE file parsing for Lossless.dll shader extraction
+#   dxbc (dxvk): DXBC to SPIR-V shader translation for LSFG frame generation
 # FFmpeg is not here yet (docs/las/ANDROID-PORT.md, Fase 2).
 # Runs in Git Bash on Windows (or any bash) with the Android SDK's NDK and CMake; each part is skipped when its output
 # exists (delete out/ to redo).
@@ -44,6 +46,10 @@ fetch https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.350.1.tar.gz
       078a9411298e4e0f60f5f5398c890783427c25a414619294ca8e69587bbd5eae volk-1.4.350.1.tar.gz
 fetch https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2 \
       fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7 dejavu-fonts-ttf-2.37.tar.bz2
+fetch https://github.com/trailofbits/pe-parse/archive/refs/tags/v1.1.0.tar.gz \
+      313a403b7262a9987daaf5ae433ab2c73f2f0a1a5b808537e5c430e987bb3b91 pe-parse-v1.1.0.tar.gz
+fetch https://github.com/doitsujin/dxvk/archive/refs/tags/v2.6.1.tar.gz \
+      5910f74c79e0c519cb7749bd583b4676f2060b521828ff4696448beafa34e8f9 dxvk-v2.6.1.tar.gz
 
 # DejaVu Sans: the system font substitute when the player hasn't imported the Switch's (runtime/hle/pl.c; the one
 # Linux uses - Android's Roboto lacks glyphs the game asks for)
@@ -64,6 +70,25 @@ fi
 if [ ! -f "$P/volk/volk.c" ]; then
     unpack volk-1.4.350.1.tar.gz volk
     mkdir -p "$P/volk" && cp "$W/volk/volk.h" "$W/volk/volk.c" "$W/volk/LICENSE.md" "$P/volk/"
+fi
+
+# pe-parse: PE file parsing for Lossless.dll shader extraction
+if [ ! -f "$P/include/parser-library/parse.h" ]; then
+    unpack pe-parse-v1.1.0.tar.gz pe-parse
+    mkdir -p "$P/include/parser-library"
+    cp -r "$W/pe-parse/pe-parser-library/include/parser-library" "$P/include/"
+fi
+
+# dxvk (dxbc): DXBC to SPIR-V shader translation for LSFG
+if [ ! -f "$P/include/dxbc/dxbc_module.h" ]; then
+    unpack dxvk-v2.6.1.tar.gz dxvk
+    "$CMAKE" -S "$W/dxvk/thirdparty/dxbc" -B "$W/dxvk/build" "${ANDROID_CMAKE[@]}" -DBUILD_SHARED_LIBS=OFF
+    "$CMAKE" --build "$W/dxvk/build" -j"$JOBS"
+    mkdir -p "$P/include/dxbc" "$P/include/spirv" "$P/include/dxvk"
+    cp -r "$W/dxvk/thirdparty/dxbc/include/dxbc" "$P/include/"
+    cp -r "$W/dxvk/thirdparty/dxbc/include/spirv" "$P/include/"
+    cp -r "$W/dxvk/include/dxvk" "$P/include/"
+    cp "$W/dxvk/build/libdxbc.a" "$P/lib/libdxbc.a"
 fi
 
 # SDL3: the shared library and the Java side of the same version (org.libsdl.app, compiled into the app)
