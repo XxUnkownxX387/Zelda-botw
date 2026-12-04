@@ -18,7 +18,7 @@ android {
     ndkVersion = "30.0.16248370"
 
     defaultConfig {
-        applicationId = "com.botwrecomp.android"
+        applicationId = "com.botwrecomp.android.test"
         minSdk = 30
         targetSdk = 36
         versionCode = 61
@@ -67,6 +67,12 @@ android {
     }
 
     signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
         if (releaseKey.exists()) create("release") {
             val p = Properties().apply { releaseKey.inputStream().use { load(it) } }
             storeFile = file(p.getProperty("storeFile"))
@@ -77,6 +83,10 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("debug")
+            isDebuggable = true
+        }
         getByName("release") {
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
@@ -147,7 +157,7 @@ val prepareBotwRecompAndroid by tasks.registering {
             g.resolve("python/lib").copyRecursively(a.resolve("python/lib"), overwrite = true)
             g.resolve("site").copyRecursively(a.resolve("site"), overwrite = true)
             g.resolve("zig/lib").copyRecursively(a.resolve("zig/lib"), overwrite = true)
-            for (n in listOf("gen.py", "lifter.py", "analyze.py", "nso.py", "passes.py", "patches.py", "simd_c.py"))
+            for (n in listOf("gen.py", "lifter.py", "analyze.py", "nso.py", "passes.py", "tools/patches.py", "tools/simd_c.py"))
                 repo.resolve("tools/$n").copyTo(a.resolve("tools/$n"), overwrite = true)
             for (n in listOf("cpu.h", "simd.h", "simd_fp.h", "gamelib.h"))
                 repo.resolve("runtime/$n").copyTo(a.resolve("gamelib-src/$n"), overwrite = true)
