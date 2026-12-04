@@ -48,6 +48,8 @@ fetch https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_3
       fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7 dejavu-fonts-ttf-2.37.tar.bz2
 fetch https://github.com/trailofbits/pe-parse/archive/refs/tags/v1.1.0.tar.gz \
       313a403b7262a9987daaf5ae433ab2c73f2f0a1a5b808537e5c430e987bb3b91 pe-parse-v1.1.0.tar.gz
+fetch https://github.com/doitsujin/dxvk/archive/refs/tags/v2.6.1.tar.gz \
+      5910f74c79e0c519cb7749bd583b4676f2060b521828ff4696448beafa34e8f9 dxvk-v2.6.1.tar.gz
 
 # DejaVu Sans: the system font substitute when the player hasn't imported the Switch's (runtime/hle/pl.c; the one
 # Linux uses - Android's Roboto lacks glyphs the game asks for)
@@ -71,14 +73,17 @@ if [ ! -f "$P/volk/volk.c" ]; then
 fi
 
 # pe-parse: PE file parsing for Lossless.dll shader extraction
-if [ ! -f "$P/include/parser-library/parse.h" ]; then
+if [ ! -f "$P/lib/libpe-parse.a" ]; then
     unpack pe-parse-v1.1.0.tar.gz pe-parse
+    "$CMAKE" -S "$W/pe-parse/pe-parser-library" -B "$W/pe-parse/build" "${ANDROID_CMAKE[@]}" -DBUILD_SHARED_LIBS=OFF
+    "$CMAKE" --build "$W/pe-parse/build" -j"$JOBS"
     mkdir -p "$P/include/parser-library"
     cp -r "$W/pe-parse/pe-parser-library/include/parser-library" "$P/include/"
+    cp "$W/pe-parse/build/libpe-parse.a" "$P/lib/libpe-parse.a"
 fi
 
 # dxbc (from BloodFrame/dxvk): DXBC to SPIR-V shader translation for LSFG
-# Use the local thirdparty/dxbc which has CMakeLists.txt
+# Use the local thirdparty/dxbc source which has CMakeLists.txt
 if [ ! -f "$P/include/dxbc/dxbc_module.h" ]; then
     "$CMAKE" -S "$D/../../thirdparty/dxbc" -B "$W/dxbc/build" "${ANDROID_CMAKE[@]}" -DBUILD_SHARED_LIBS=OFF
     "$CMAKE" --build "$W/dxbc/build" -j"$JOBS"
