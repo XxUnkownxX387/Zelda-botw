@@ -118,6 +118,7 @@ typedef struct {
     int vibration;         // a controller's rumble from the game's vibration (hle/input.c), % (0: off; 100 by default)
     bool vibration_phone;  // the phone's own motor where no controller has one (hle/input.c; off by default)
 #endif
+    int far_plane_override; // 0 = auto (game default 25000), else custom far plane distance
     int language;        // LANG_AUTO or an index into g_language_codes: the game's text language
     bool aspect_asked;   // the start screen's one-time "authentic 16:9 or unlocked?" question was answered
     bool menu_tip_seen;  // the start screen's one-time "how to open the menu" note was shown (first PLAY ever)

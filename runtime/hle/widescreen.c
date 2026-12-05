@@ -180,6 +180,12 @@ void rt_persp_update(uint64_t proj) {
     if (!widescreen_allowed()) return;
     float shape = load_shape();
     float *p = (float *)(uintptr_t)(proj + 0x98);  // near, far, fovy, sin, cos, tan, aspect (+0xB0)
+
+    // Far plane override: if set in settings, override the game's far plane
+    if (g_settings.far_plane_override > 0) {
+        p[1] = (float)g_settings.far_plane_override;
+    }
+
     if (!shape_vert_plus(shape) && atomic_load_explicit(&vert_used, memory_order_acquire)) {
         pthread_mutex_lock(&vert_mu);
         for (int i = 0; i < VERT_SLOTS; i++) {
