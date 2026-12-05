@@ -523,7 +523,7 @@ static void settings_save_locked(void) {
     else if (g_settings.res_mode == RES_Q50) fprintf(f, "resolution = 50%%\n");
     else if (g_settings.res_mode >= 1 && g_settings.res_mode <= 8) fprintf(f, "resolution = %dx\n", g_settings.res_mode);
     else fprintf(f, "resolution = match\n");
-    if (g_settings.far_plane_override > 0) fprintf(f, "far_plane_override = %d\n", g_settings.far_plane_override);
+    fprintf(f, "far_plane_override = %d\n", g_settings.far_plane_override);
     fprintf(f, "language = %s\n", g_language_codes[g_settings.language > LANG_AUTO && g_settings.language < N_LANGUAGES
                                                      ? g_settings.language : LANG_AUTO]);
     fprintf(f, "aspect_asked = %d\n", g_settings.aspect_asked);

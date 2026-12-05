@@ -770,6 +770,19 @@ static void tab_display(void) {
             snprintf(d + n, sizeof d - n, tr(" Dynamic: %.0f%% of the display right now."), output_scale_dynamic_factor() * 100);
         if (opt_choice("Internal resolution", &ri, res, NRES, RES_MATCH_AT, d, false)) g_settings.res_mode = res_mode[ri];
     }
+    {   // Render distance: how far the 3D scene is drawn
+        static const char *frd[] = {"Auto (25000)", "25000", "50000", "75000", "100000"};
+        static const int frd_mode[] = {0, 25000, 50000, 75000, 100000};
+        enum { NFRD = sizeof frd_mode / sizeof frd_mode[0] };
+        int fi = 0;
+        for (int i = 0; i < NFRD; i++) if (frd_mode[i] == g_settings.far_plane_override) fi = i;
+        int fi_new = fi;
+        if (opt_choice("Render distance", &fi_new, frd, NFRD, 0,
+                       "How far the 3D scene is rendered. Auto uses the game's default distance. "
+                       "Higher values show more distant objects but may reduce performance.",
+                       false))
+            g_settings.far_plane_override = frd_mode[fi_new];
+    }
     {   // bilinear next to each OS's own upscaler (MetalFX on macOS) or AMD FSR 1 and Snapdragon GSR 1 (Vulkan)
 #ifdef __APPLE__
         static const char *ups[] = {"Bilinear", "MetalFX"};
