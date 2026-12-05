@@ -177,14 +177,15 @@ void rt_persp_update(uint64_t proj) {
     uintptr_t vt = 0;
     memcpy(&vt, (const void *)(uintptr_t)proj, sizeof vt);
     persp_vtable_record(vt);
-    if (!widescreen_allowed()) return;
-    float shape = load_shape();
-    float *p = (float *)(uintptr_t)(proj + 0x98);  // near, far, fovy, sin, cos, tan, aspect (+0xB0)
 
     // Far plane override: if set in settings, override the game's far plane
+    float *p = (float *)(uintptr_t)(proj + 0x98);  // near, far, fovy, sin, cos, tan, aspect (+0xB0)
     if (g_settings.far_plane_override > 0) {
         p[1] = (float)g_settings.far_plane_override;
     }
+
+    if (!widescreen_allowed()) return;
+    float shape = load_shape();
 
     if (!shape_vert_plus(shape) && atomic_load_explicit(&vert_used, memory_order_acquire)) {
         pthread_mutex_lock(&vert_mu);
