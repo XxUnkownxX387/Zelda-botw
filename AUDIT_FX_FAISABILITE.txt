@@ -1,0 +1,1030 @@
+================================================================================
+AUDIT FINAL DE FAISABILITE — MOTEUR RESHADE FX
+Projet : BOTWRecompAndroid
+Date   : 2026-12-06
+Branche: restore/upstream-original (56515ae)
+Nature : audit en lecture seule — aucun fichier du projet modifie, aucune
+         compilation, aucun commit. Ce fichier est le seul ajout.
+================================================================================
+
+
+SOMMAIRE
+--------
+1. Integration dans post_process()
+2. Compilateur ReShade FX
+3. Descriptor sets et pipeline Vulkan
+4. Faisabilite du premier shader
+5. Strategie corrigee A -> E
+Conclusion :
+   1. Erreurs ou approximations du rapport precedent
+   2. Points techniquement confirmes
+   3. Risques non resolus
+   4. Toute premiere modification recommandee
+   5. Difficulté estimee de chaque etape
+
+
+================================================================================
+1. INTEGRATION DANS post_process()
+================================================================================
+
+1.1 Chaine d'appel reelle
+-------------------------
+
+backend_present() appelle vk_present_draw() dans device.c :
+
+    // device.c:1836
+    vk_present_draw(cb, b, (float)vx, (float)vy, (float)vw, (float)vh, pv);
+    ...
+    menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
+
+vk_present_draw() appelle post_process() :
+
+    // exec.c:10163
+    void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy,
+                         float vw, float vh, const float pv[8]) {
+        if (!b || !b->image || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) return;
+        VkImageView src = post_process(cb, b, pv[6] > 0 ? vw / pv[6] : vw,
+                                             pv[7] > 0 ? vh / pv[7] : vh);
+        ...
+        VkDescriptorImageInfo ii = {vk_default_sampler(true), src,
+                                    VK_IMAGE_LAYOUT_GENERAL};
+
+post_process() est le SEUL point d'insertion possible pour un effet sur l'image
+finale : il n'est appele que depuis vk_present_draw() (exec.c:10165). Il est
+aussi appele pour chaque image generee par la generation de frames
+(device.c:1759), donc un effet FX tournerait aussi sur ces images.
+
+Le menu ImGui est dessine APRES vk_present_draw() (device.c:1836-1840) :
+les FX affectent l'image du jeu et son HUD, pas le menu de l'emulateur.
+
+
+1.2 vk_frame_suspend() / vk_frame_resume()
+------------------------------------------
+
+    // device.c:1473
+    void vk_frame_suspend(void) {
+        if (cur_frame.ok) vk_end_rendering(vk_cmd());
+    }
+    void vk_frame_resume(void) {
+        if (!cur_frame.ok) return;
+        VkCommandBuffer cb = vk_cmd();
+        VkRenderingAttachmentInfo ca = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = g_vk.sc_views[cur_frame.image],
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+        VkRenderingInfo ri = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {{0, 0}, g_vk.sc_extent}, .layerCount = 1,
+            .colorAttachmentCount = 1, .pColorAttachments = &ca};
+        if (!vk_begin_rendering(cb, &ri, &g_vk.sc_format,
+                                VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) return;
+        VkViewport vp = {0, 0, (float)g_vk.sc_extent.width,
+                         (float)g_vk.sc_extent.height, 0, 1};
+        VkRect2D sc = {{0, 0}, g_vk.sc_extent};
+        vkCmdSetViewport(cb, 0, 1, &vp);
+        vkCmdSetScissor(cb, 0, 1, &sc);
+    }
+
+Points confirmes :
+
+- vk_frame_suspend() termine le rendu de l'image de swapchain si la frame
+  est active.
+- vk_frame_resume() le rouvre avec LOAD_OP_LOAD et restaure viewport/scissor.
+- Les passes FX peuvent donc s'executer HORS du rendu de la swapchain, puis
+  vk_frame_resume() rouvre le rendu avant le draw de presentation.
+- vk_frame_resume() restaure un viewport POSITIF. Si la passe FX utilise un
+  viewport negatif (voir section 4), l'etat ne fuit pas.
+
+
+1.3 Point d'insertion exact — erreur critique du plan precedent
+---------------------------------------------------------------
+
+Code actuel de post_process() :
+
+    // exec.c:10016
+    static VkImageView post_process(VkCommandBuffer cb, TexBackend *b,
+                                    double ow_d, double oh_d) {
+        VkImageView v = raw_view(b);
+        bool smaa = g_settings.antialias == AA_SMAA,
+             fxaa = g_settings.antialias == AA_FXAA;
+        ...
+        bool fsr = ...;
+        ...
+        if (!smaa && !fxaa && !fsr) return v;       // <-- 10036
+        gp_mark(...);
+        extern void vk_frame_suspend(void);
+        extern void vk_frame_resume(void);
+        vk_frame_suspend();                          // <-- 10041
+        ...                                          // passes SMAA / FXAA / FSR
+        vk_full_barrier(cb);                         // <-- 10081
+        vk_frame_resume();                           // <-- 10082
+        ...
+        return v;                                    // <-- 10092
+    }
+
+Le plan precedent disait « inserer les passes FX avant vk_frame_resume() ».
+C'est insuffisant : avec les reglages par defaut (AA_OFF, upscaler
+bilineaire), post_process() retourne a la ligne 10036 AVANT
+vk_frame_suspend(). Un FX insere pres de vk_frame_resume() ne s'executerait
+donc JAMAIS dans la configuration par defaut.
+
+Correction necessaire :
+
+    bool fx = fx_any_active();
+    if (!smaa && !fxaa && !fsr && !fx) return v;     // ligne 10036 modifiee
+    ...
+    vk_frame_suspend();                               // ligne 10041
+    ...                                               // AA / FSR
+    if (fx) v = fx_run(cb, v, fw, fh);                // juste avant 10081
+    vk_full_barrier(cb);                              // ligne 10081
+    vk_frame_resume();                                // ligne 10082
+    return v;                                         // ligne 10092
+
+Il faut aussi suivre la taille reelle de v :
+
+- au depart : fw = b->width, fh = b->height ;
+- apres SMAA/FXAA : inchange ;
+- apres FSR/SGSR : fw = ow, fh = oh.
+
+Sans ce suivi, la cible FX n'aurait pas la bonne taille quand l'upscaler
+est actif.
+
+
+1.4 Duree de vie des images et command buffers
+----------------------------------------------
+
+- Command buffer : post_process() recoit le cb de la frame (vk_cmd()), et
+  toutes les passes FX sont enregistrees dedans. Elles sont donc soumises
+  avec la frame, dans le meme ordre.
+
+- Image de sortie FX : elle doit etre persistante entre les frames (creee
+  une fois, reutilisee), puis detruite de facon differee au changement de
+  taille/format. Le modele existe deja :
+
+    // exec.c:9920
+    static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
+        static TexBackend img[POST_IMAGES];
+        TexBackend *d = &img[i];
+        if (d->image && (d->width != w || d->height != h || d->format != f)) {
+            vk_views_forget(d);
+            vk_defer_image(d->image, d->mem);
+            d->image = VK_NULL_HANDLE;
+            d->mem = VK_NULL_HANDLE;
+        }
+        ...
+    }
+
+  vk_defer_image() enregistre la sequence de soumission en cours
+  (textures.c:820) ; vk_collect_dead() ne libere qu'une fois le GPU passe
+  (textures.c:580-595). C'est le mecanisme a reutiliser.
+
+- Descriptor sets : vk_alloc_set() alloue par soumission (exec.c:1217), et
+  le pool est reinitialise quand le slot de soumission est reutilise
+  (exec.c:896). Un set alloue pour la passe FX est valide jusqu'a la fin de
+  la soumission, donc pour toute la frame.
+
+- UBO : vk_transient_copy() retourne un VkSpan valide jusqu'a la fin de la
+  soumission (exec.c:1431, vk.h:107-110). Le ring supporte
+  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT (exec.c:1298-1300). C'est le bon
+  mecanisme pour un UBO par frame.
+
+
+1.5 Layouts et barrieres
+------------------------
+
+Le backend utilise UN SEUL layout, VK_IMAGE_LAYOUT_GENERAL, pour toutes les
+images (vk.h:1-10, commentaire de conception). Les passes FX doivent suivre
+cette convention :
+
+- creer l'image de sortie et la passer en GENERAL via vk_image_init_layout()
+  (textures.c:524) ;
+- rendre dedans avec VkRenderingAttachmentInfo.imageLayout =
+  VK_IMAGE_LAYOUT_GENERAL ;
+- echantillonner l'entree en GENERAL.
+
+La barriere utilisee par les passes existantes est vk_full_barrier()
+(exec.c:991) :
+
+    VkMemoryBarrier2 mb = {
+        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT |
+                         VK_ACCESS_2_MEMORY_WRITE_BIT};
+
+C'est grossier mais prouve : post_pass() l'utilise avant chaque passe
+(exec.c:9983), et post_process() l'utilise avant vk_frame_resume()
+(exec.c:10081). Pour la phase 1, une barriere complete avant la passe FX et
+la barriere existante avant vk_frame_resume() suffisent.
+
+
+1.6 Recuperation et transmission de l'image finale
+--------------------------------------------------
+
+post_process() retourne un VkImageView. vk_present_draw() le lie ensuite
+comme sampler :
+
+    // exec.c:10167-10170
+    VkDescriptorSet ds = vk_alloc_set(present_set_layout);
+    VkDescriptorImageInfo ii = {vk_default_sampler(true), src,
+                                VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w = {..., .dstBinding = 0,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &ii};
+
+Donc :
+
+- la vue FX doit etre en GENERAL ;
+- elle est echantillonnee avec le sampler lineaire par defaut ;
+- il n'y a PAS de blit : c'est un triangle plein ecran (present.vert +
+  present.frag, shaders.c:326 et suivants).
+
+Conclusion section 1 : l'insertion est faisable, mais UNIQUEMENT apres avoir
+corrige le retour anticipe ligne 10036, et en suivant la taille reelle de v
+(avant/apres upscale).
+
+
+================================================================================
+2. COMPILATEUR RESHADE FX
+================================================================================
+
+2.1 Signature exacte
+--------------------
+
+Declaration :
+
+    // effect_codegen.hpp:421
+    codegen *create_codegen_spirv(bool vulkan_semantics, bool debug_info,
+                                  bool uniforms_to_spec_constants,
+                                  bool enable_16bit_types = false,
+                                  bool flip_vert_y = false);
+
+Definition :
+
+    // effect_codegen_spirv.cpp:2590
+    codegen *reshadefx::create_codegen_spirv(bool vulkan_semantics,
+                                             bool debug_info,
+                                             bool uniforms_to_spec_constants,
+                                             bool enable_16bit_types,
+                                             bool flip_vert_y) {
+        return new codegen_spirv(vulkan_semantics, debug_info,
+                                 uniforms_to_spec_constants,
+                                 enable_16bit_types, flip_vert_y);
+    }
+
+Configuration recommandee pour la phase 1 :
+
+    create_codegen_spirv(true, false, false, false, false)
+
+Justification :
+
+- vulkan_semantics = true : indispensable. SV_VertexID devient
+  BuiltInVertexIndex (effect_codegen_spirv.cpp:810), et le pixel shader
+  recoit OriginUpperLeft (l.1546), ce qui correspond a Vulkan.
+- debug_info = false : pas de OpName/OpSource inutiles.
+- uniforms_to_spec_constants = false : les uniforms vont dans l'UBO global
+  (set 0, binding 0). Avec true, ils deviendraient des constantes de
+  specialisation, pas un UBO.
+- enable_16bit_types = false : evite les capabilities 16 bits non
+  necessaires.
+- flip_vert_y = false : correct UNIQUEMENT si la passe FX utilise un
+  viewport de hauteur negative (voir section 4). ReShade fait exactement
+  cela sur Vulkan.
+
+
+2.2 Procedure exacte de compilation
+-----------------------------------
+
+    reshadefx::preprocessor pp;
+    pp.add_include_path(...);                       // optionnel en phase 1
+    pp.add_macro_definition("BUFFER_WIDTH", ...);   // optionnel
+    pp.append_string(source_avec_newline, path);    // voir contrainte ci-dessous
+
+    if (!pp.errors().empty()) { /* erreurs preprocesseur */ }
+
+    reshadefx::parser parser;
+    std::unique_ptr<reshadefx::codegen> cg(
+        reshadefx::create_codegen_spirv(true, false, false, false, false));
+
+    if (!parser.parse(pp.output(), cg.get())) { /* parser.errors() */ }
+
+    reshadefx::effect_module &mod = cg->module();
+
+    for (const auto &tech : mod.techniques) {
+        for (const auto &pass : tech.passes) {
+            std::string vs, ps, asm_dummy, err_dummy;
+            cg->assemble_code_for_entry_point(pass.vs_entry_point,
+                                              vs, asm_dummy, err_dummy);
+            cg->assemble_code_for_entry_point(pass.ps_entry_point,
+                                              ps, asm_dummy, err_dummy);
+        }
+    }
+
+Contraintes confirmees dans le code :
+
+- append_string() exige que la source se termine par \n :
+
+    // effect_preprocessor.cpp:146-150
+    bool reshadefx::preprocessor::append_string(std::string source_code,
+                    const std::filesystem::path &path) {
+        if (source_code.empty() || source_code.back() != '\n')
+            return false;
+
+- Les erreurs du preprocesseur sont dans pp.errors()
+  (effect_preprocessor.hpp:76), celles du parseur dans parser.errors()
+  (effect_parser.hpp:33).
+- assemble_code_for_entry_point() a QUATRE parametres :
+
+    // effect_codegen.hpp:43
+    virtual bool assemble_code_for_entry_point(
+        const std::string &entry_point_name, std::string &binary,
+        std::string &assembly, std::string &errors) const = 0;
+
+  Les deux derniers peuvent etre des std::string jetables. Le backend SPIR-V
+  ne les remplit pas.
+
+
+2.3 Recuperation des blobs SPIR-V et nom d'entree
+-------------------------------------------------
+
+Le nom d'entree n'est PAS "main". La chaine exacte est :
+
+- define_entry_point() transforme F... en E... (effect_codegen_spirv.cpp:
+  1237-1255) ;
+- OpEntryPoint ecrit func.unique_name (l.1562-1566) ;
+- pass.vs_entry_point / pass.ps_entry_point recoivent ce nom
+  (effect_parser_stmt.cpp:2258, 2270).
+
+Donc :
+
+    VkPipelineShaderStageCreateInfo vs_stage = {
+        ..., .module = vs_module, .pName = pass.vs_entry_point.c_str()
+    };
+    VkPipelineShaderStageCreateInfo ps_stage = {
+        ..., .module = ps_module, .pName = pass.ps_entry_point.c_str()
+    };
+
+Utiliser "main" ferait echouer la creation du pipeline
+(VUID-VkPipelineShaderStageCreateInfo-pName-00707).
+
+Le blob produit est un module SPIR-V complet :
+
+- en-tete ecrit par finalize_header_section() (l.305-313) ;
+- version SPIR-V 1.3 forcee (0x10300, l.309) ;
+- un seul OpEntryPoint par appel (l.379-411).
+
+SPIR-V 1.3 exige Vulkan 1.1+. minSdk 30 garantit Vulkan 1.1 sur Android 11+,
+donc c'est compatible. A noter si le projet devait un jour tourner sur
+Vulkan 1.0.
+
+
+2.4 Dependances reellement necessaires
+--------------------------------------
+
+Les 16 fichiers du compilateur (effect_*.cpp/.hpp, effect_token.hpp,
+effect_symbol_table_intrinsics.inl) n'ont AUCUNE dependance Windows/D3D.
+Ils utilisent :
+
+- <spirv.hpp> et <GLSL.std.450.h> (effect_codegen_spirv.cpp:15-18) ;
+- <filesystem> dans le preprocesseur (effect_preprocessor.hpp:10) ;
+- <charconv> (effect_codegen_spirv.cpp:10, effect_lexer.cpp:8) ;
+- alloca dans effect_symbol_table.cpp:319 et :335.
+
+Deux points Android confirmes :
+
+1. alloca : effect_symbol_table.cpp:8 inclut <malloc.h>. Sur bionic
+   (NDK 30), <malloc.h> n'inclut pas <alloca.h> et ne declare pas alloca.
+   Le header NDK alloca.h definit :
+
+       #define alloca(size) __builtin_alloca(size)
+
+   Il faut donc ajouter #include <alloca.h> (ou remplacer par
+   __builtin_alloca). C'est un patch obligatoire, faible risque.
+
+2. std::filesystem : disponible avec C++17 et le NDK 30 (-std=c++17
+   confirme dans CMakeLists.txt:82). Pas de dependance supplementaire.
+
+Pas d'usage d'exceptions ni de RTTI dans le compilateur (les seules
+occurrences de dynamic_cast sont des chaines de tokens reserves dans
+effect_lexer.cpp:290).
+
+
+2.5 Corrections au plan precedent
+---------------------------------
+
+- La signature a 5 parametres est correcte, mais il faut preciser
+  flip_vert_y et le viewport negatif (section 4).
+- assemble_code_for_entry_point() a 4 parametres, pas 2.
+- Le pName doit etre le nom E..., pas "main".
+- append_string() exige un \n final.
+- <malloc.h> ne suffit pas pour alloca sous Android : <alloca.h> requis.
+
+
+================================================================================
+3. DESCRIPTOR SETS ET PIPELINE VULKAN
+================================================================================
+
+3.1 Bindings reellement generes
+-------------------------------
+
+Le backend SPIR-V fixe les sets suivants :
+
+- UBO global : set 0, binding 0 :
+
+    // effect_codegen_spirv.cpp:1094-1095
+    add_decoration(_global_ubo_variable, spv::DecorationDescriptorSet, { 0 });
+    add_decoration(_global_ubo_variable, spv::DecorationBinding, { 0 });
+
+- Samplers combines : set 1, binding = index dans _module.samplers au
+  depart (l.983-985), puis RENUMEROTES par entry point dans
+  assemble_code_for_entry_point() (l.445-455). Le binding final est l'index
+  dans entry_point->referenced_samplers.
+
+- Storage images : set 2, binding = index dans _module.storages
+  (l.996-998), egalement renumérote.
+
+Pour la phase 1, avec un seul sampler BackBuffer utilise par le PS, le
+binding final est set 1, binding 0.
+
+
+3.2 Descriptor set layouts necessaires
+--------------------------------------
+
+PHASE 1 (minimal) :
+
+    Set | Binding | Type                                      | Count | Stage
+    ----+---------+-------------------------------------------+-------+----------------
+     0  |    0    | VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER         |   1   | VERTEX|FRAGMENT
+     1  |    0    | VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER |   1   | FRAGMENT
+
+Le pipeline layout doit contenir ces deux set layouts, dans cet ordre. Un
+set 2 vide n'est pas necessaire tant que le shader ne declare pas de storage
+image.
+
+MOTEUR COMPLET :
+
+    Set | Binding | Type                       | Count
+    ----+---------+----------------------------+--------
+     0  |    0    | UBO                        |   1
+     1  | 0..N-1  | combined image sampler     |   N
+     2  | 0..M-1  | storage image              |   M
+
+Le nombre N et l'ordre des samplers doivent etre lus dans
+pass.sampler_bindings (effect_parser_stmt.cpp:2740-2749), pas dans l'ordre
+de declaration du source. Chaque sampler_binding donne :
+
+- entry_point_binding : le binding Vulkan ;
+- index : l'index dans _module.samplers, donc
+  _module.samplers[index].texture_name et son semantic.
+
+C'est ce qui permet de relier le binding 0 a BackBuffer (texture de
+semantique COLOR).
+
+
+3.3 Connexion UBO et sampler BackBuffer
+---------------------------------------
+
+UBO : _module.uniforms contient les offsets et tailles calcules par
+define_uniform() :
+
+    // effect_codegen_spirv.cpp:1117-1119
+    info.offset = _module.total_uniform_size;
+    info.offset = align_up(info.offset, alignment);
+    _module.total_uniform_size = info.offset + info.size;
+
+Pour uniform float Amount : offset = 0, size = 4, total_uniform_size = 4.
+
+L'engine ecrit la valeur a l'offset donne, puis cree le descripteur :
+
+    VkSpan s = vk_transient_copy(uniform_data,
+                                 mod.total_uniform_size, 256);
+    VkDescriptorBufferInfo bi = {s.buf, s.off, mod.total_uniform_size};
+
+ubo_span() (exec.c:5123) borne la taille a maxUniformBufferRange.
+L'alignement 256 respecte minUniformBufferOffsetAlignment sur les GPU
+mobiles.
+
+Sampler BackBuffer : le shader declare :
+
+    texture BackBufferTex : COLOR;
+    sampler BackBuffer { Texture = BackBufferTex; };
+
+Le parser enregistre sampler.texture_name = BackBufferTex
+(effect_parser_stmt.cpp:1794). L'engine associe ce sampler a la vue source
+(v) et le lie au binding indique par pass.sampler_bindings. En phase 1, un
+seul sampler, donc binding 0.
+
+
+3.4 Compatibilite avec l'existant
+---------------------------------
+
+- Pool de descripteurs : vk_alloc_set() cree des pools contenant UBO,
+  storage buffer, combined image sampler, sampled image, sampler et UBO
+  dynamique (exec.c:1223-1227). Il NE CONTIENT PAS
+  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE. La phase 1 (UBO + sampler) passe. La
+  phase 2 (storage images) exigera soit d'ajouter ce type au pool, soit un
+  pool dedie.
+
+- Rendering : vk_begin_rendering() gere le dynamic rendering et le fallback
+  render pass (rpcompat.c:393-444). Un pipeline FX doit faire comme
+  post_pipeline() : utiliser VkPipelineRenderingCreateInfo en dynamic
+  rendering, et vk_rp_compat() sinon (exec.c:9911-9916).
+
+- Pipeline independant : oui, c'est possible sans casser l'existant. Le
+  pipeline FX a son propre VkPipelineLayout, ses propres
+  VkDescriptorSetLayout, ses propres VkShaderModule et ses propres entrees
+  de cache. Il partage seulement g_vk.pcache (sur) et le cache de render
+  passes vk_rp_compat() (indexe par formats, sur). Les layouts post_layout
+  et present_layout ne sont pas touches.
+
+- Etat de pipeline : apres le draw FX, appeler ss_forget() comme
+  post_pass() (exec.c:10006), car le cache d'etat suppose que le dernier
+  pipeline lie est celui du jeu. vk_present_draw() le fait deja avant son
+  propre draw (exec.c:10177), mais le faire dans l'engine FX est plus sur si
+  plusieurs passes FX s'enchainent.
+
+- Creation du pipeline avant vk_begin_rendering() : post_pass() le fait
+  expres a cause d'un crash du driver NVIDIA (exec.c:9980). L'engine FX doit
+  suivre le meme ordre.
+
+
+3.5 Minimal vs complet
+----------------------
+
+    Element                | Phase 1          | Moteur complet
+    -----------------------+------------------+---------------------------
+    Set 0 UBO              | oui              | oui
+    Set 1 samplers         | 1 (BackBuffer)   | N
+    Set 2 storage images   | non              | oui
+    Push constants         | non              | possible
+    Render targets FX      | 1 cible interne  | pass.render_target_names[8]
+    Blend / write mask     | non              | pass.blend_*, write_mask
+    Mipmaps                | non              | pass.generate_mipmaps
+    Compute                | non              | pass.cs_entry_point,
+                           |                  | DispatchSizeX/Y/Z
+
+
+================================================================================
+4. FAISABILITE DU PREMIER SHADER
+================================================================================
+
+Oui, faisable, avec trois conditions techniques :
+
+1. Viewport negatif ou flip_vert_y = true.
+2. Cible de sortie en format UNORM, pas sRGB.
+3. Cible FX possedee par l'engine, pas un slot post_image().
+
+
+4.1 Le probleme du sens vertical
+--------------------------------
+
+Le vertex shader canonique de ReShade (fx/ReShade.fxh) est :
+
+    void PostProcessVS(in uint id : SV_VertexID,
+                       out float4 position : SV_Position,
+                       out float2 texcoord : TEXCOORD)
+    {
+        texcoord.x = (id == 2) ? 2.0 : 0.0;
+        texcoord.y = (id == 1) ? 2.0 : 0.0;
+        position = float4(texcoord * float2(2.0, -2.0) + float2(-1.0, 1.0),
+                          0.0, 1.0);
+    }
+
+Ce shader suppose une NDC avec Y vers le haut (D3D). En Vulkan, la NDC a Y
+vers le bas. ReShade compense dans son backend Vulkan :
+
+    // vulkan_impl_command_list.cpp:503-505
+    // Flip viewport vertically
+    viewport_data[i].y += viewport_data[i].height;
+    viewport_data[i].height = -viewport_data[i].height;
+
+C'est pour cela que runtime.cpp:1779 appelle create_codegen_spirv(...,
+false) pour flip_vert_y. Le plan precedent ne mentionnait pas ce point.
+Avec un viewport POSITIF comme les passes existantes (post_pass,
+exec.c:10004), l'image serait RETOURNEE VERTICALEMENT.
+
+Deux solutions valides :
+
+- Recommandee : garder flip_vert_y = false et utiliser un viewport de
+  hauteur negative pour la passe FX, comme ReShade. Compatible avec les
+  shaders tiers qui utilisent le VS canonique.
+- Alternative : flip_vert_y = true et viewport positif. Plus simple, mais
+  retourne aussi toute geometrie non plein ecran et s'ecarte du comportement
+  ReShade.
+
+Le viewport negatif est autorise en Vulkan 1.1 core (VK_KHR_maintenance1),
+donc compatible avec minSdk 30.
+
+
+4.2 Le format de sortie
+-----------------------
+
+raw_view() transforme volontairement les vues sRGB en UNORM :
+
+    // exec.c:9846-9856
+    VkFormat f = b->format == VK_FORMAT_R8G8B8A8_SRGB
+                   ? VK_FORMAT_R8G8B8A8_UNORM
+               : b->format == VK_FORMAT_B8G8R8A8_SRGB
+                   ? VK_FORMAT_B8G8R8A8_UNORM : b->format;
+
+Le projet traite l'image finale comme des OCTETS BRUTS, sans decodage gamma.
+Si la cible FX utilisait le format sRGB de l'image source, le GPU encoderait
+en sRGB a l'ecriture, puis le sampler de presentation decoderait :
+aller-retour inutile, perte de precision et semantique differente.
+
+Correction : la cible FX doit etre en UNORM (le twin UNORM du format source,
+ou VK_FORMAT_R8G8B8A8_UNORM en repli). Les passes SMAA/FXAA/FSR utilisent
+deja VK_FORMAT_R8G8B8A8_UNORM (exec.c:10049, etc.).
+
+
+4.3 Le pool d'images
+--------------------
+
+post_image() gere 7 slots statiques (POST_IMAGES = 7, exec.c:9920) :
+
+- 0, 1, 2 : SMAA ;
+- 3, 4 : FSR EASU/RCAS ;
+- 5, 6 : upscale de scene.
+
+Tous sont utilises selon la configuration. Reutiliser un slot pour FX
+creerait des collisions. L'engine FX doit posseder son propre pool (au moins
+une image de sortie, deux pour un ping-pong), avec le meme schema de
+creation/destruction differee que post_image().
+
+
+4.4 Exemple minimal compatible
+------------------------------
+
+    // Example.fx — original, sans include, sans profondeur.
+
+    texture BackBufferTex : COLOR;
+    sampler BackBuffer { Texture = BackBufferTex; };
+
+    uniform float Amount <
+        ui_type = "slider";
+        ui_min = 0.0;
+        ui_max = 1.0;
+        ui_step = 0.01;
+        ui_label = "Amount";
+    > = 0.5;
+
+    void VS(in uint id : SV_VertexID,
+            out float4 pos : SV_Position,
+            out float2 uv : TEXCOORD0)
+    {
+        uv = float2((id << 1) & 2, id & 2);
+        pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    }
+
+    float4 PS(float2 uv : TEXCOORD0) : SV_Target
+    {
+        float3 c = tex2D(BackBuffer, uv).rgb;
+        float g = dot(c, float3(0.299, 0.587, 0.114));
+        return float4(lerp(c, g.xxx, Amount), 1.0);
+    }
+
+    technique Example < ui_label = "Example"; >
+    {
+        pass
+        {
+            VertexShader = VS;
+            PixelShader = PS;
+        }
+    }
+
+Ce shader est valide pour les raisons suivantes, verifiees dans le code :
+
+- texture ... : COLOR; et sampler ... { Texture = ...; }; sont exactement la
+  syntaxe de fx/ReShade.fxh:37-40.
+- SV_VertexID -> BuiltInVertexIndex avec vulkan_semantics = true
+  (effect_codegen_spirv.cpp:810).
+- SV_Position en sortie VS -> BuiltInPosition (l.803-804).
+- SV_Target -> location 0 (l.780-781).
+- Une passe sans VertexShader est refusee
+  (effect_parser_stmt.cpp:2520-2524) ; ici il y en a un.
+- Le PS peut ne pas consommer SV_Position : l'absence d'entree PS
+  correspondante n'est pas une erreur (seules les entrees PS presentes sont
+  comparees, l.2582-2594).
+- tex2D, dot, lerp et les swizzles sont des intrinsics supportes.
+- L'uniforme float va a l'offset 0 du UBO (set 0, binding 0).
+- Aucune cible de rendu n'est declaree : l'engine rend dans sa propre cible,
+  ce qui est le comportement par defaut de pass.render_target_names[8] = {}.
+
+Ce qui n'est pas couvert en phase 1 : profondeur, includes, textures
+multiples, render targets, storage images, compute, blends, mipmaps,
+presets. C'est volontaire.
+
+
+================================================================================
+5. STRATEGIE CORRIGEE A -> E
+================================================================================
+
+ETAPE A — Compiler ReShade FX sous Android et produire du SPIR-V valide
+-----------------------------------------------------------------------
+
+Fichiers concernes :
+
+- third_party/reshadefx/ : 16 fichiers du compilateur + spirv.hpp +
+  GLSL.std.450.h + licences.
+- third_party/reshadefx/README.md : commit, patch alloca, licence
+  BSD-3-Clause.
+- runtime/fx/fx_compiler.hpp / fx_compiler.cpp : wrapper sans Vulkan.
+- android/.../cpp/CMakeLists.txt : cible statique + include dirs.
+- Un point d'entree de test derriere LARECOMP_FX_TEST=1 (pas encore dans le
+  rendu).
+
+Contenu :
+
+- preprocesseur + parser + create_codegen_spirv(true, false, false, false,
+  false) ;
+- append_string avec \n final ;
+- recuperation de pass.vs_entry_point / pass.ps_entry_point ;
+- assemble_code_for_entry_point() pour les deux ;
+- log : duree, nombre d'entry points, taille des blobs, uniforms.
+
+Validation :
+
+- build Android arm64-v8a reussi ;
+- log [fx] ok: 2 entry points, vs N bytes, ps M bytes, 1 uniform ;
+- dump des blobs et validation hote avec spirv-val (hors APK) ;
+- shader invalide -> message lisible, pas de crash ;
+- aucun impact sur le rendu (le test ne touche pas exec.c).
+
+Difficulte : moyenne (2-4 jours). Le risque principal est le patch alloca et
+l'integration CMake, pas l'API du compilateur.
+
+
+ETAPE B — Creer et executer un pipeline Vulkan de test
+-------------------------------------------------------
+
+Fichiers concernes :
+
+- runtime/fx/fx_engine.hpp / fx_engine.cpp (ou runtime/nvn/vulkan/fx.c).
+- runtime/nvn/vulkan/vk.h : declarations fx_any_active(), fx_run().
+- runtime/nvn/vulkan/CMakeLists.txt (via VK_SRC glob) : ajout du fichier.
+- Aucun changement dans exec.c a cette etape : le test rend dans une image
+  hors ecran et lit un pixel, ou s'execute dans un chemin de debug.
+
+Contenu :
+
+- creation des VkShaderModule depuis les blobs ;
+- VkDescriptorSetLayout set 0 (UBO) + set 1 (1 sampler) ;
+- VkPipelineLayout ;
+- VkPipeline avec vertex input vide, triangle list, 3 vertices,
+  viewport/scissor dynamiques, blend desactive, depth/stencil desactives ;
+- VkPipelineRenderingCreateInfo + fallback vk_rp_compat() ;
+- viewport negatif ({0, h, w, -h, 0, 1}) ;
+- UBO via vk_transient_copy() ;
+- descripteur sampler lie a une image de test ;
+- cible RGBA8 UNORM creee avec vk_image_init_layout().
+
+Validation :
+
+- pipeline cree sans erreur de validation ;
+- draw execute sans device loss ;
+- lecture d'un pixel : avec Amount = 0, couleur d'entree ; avec Amount = 1,
+  desaturee ;
+- pas de conflit avec post_layout / present_layout ;
+- test sur dynamic rendering ET fallback render pass si possible.
+
+Difficulte : moyenne a elevee (3-5 jours). C'est l'etape la plus risquee cote
+Vulkan : layouts, viewport negatif, fallback render pass, formats.
+
+
+ETAPE C — Appliquer le premier effet a l'image du jeu
+------------------------------------------------------
+
+Fichiers concernes :
+
+- runtime/nvn/vulkan/exec.c :
+  - ligne 10036 : condition de retour anticipe ;
+  - ligne 10041 : vk_frame_suspend() ;
+  - avant ligne 10081 : appel fx_run() ;
+  - suivi de fw/fh (taille de v).
+- runtime/fx/fx_engine.cpp : pool d'images FX, creation/destruction differee.
+- runtime/settings.h / settings.c : champ fx_enabled (provisoire).
+
+Contenu :
+
+- fx_run(cb, src_view, w, h) :
+  - cree/reutilise l'image de sortie au format UNORM ;
+  - cree le descripteur set 0 (UBO) + set 1 (sampler source) ;
+  - cree le pipeline si necessaire ;
+  - vk_full_barrier(), vk_begin_rendering(), bind, viewport negatif, draw,
+    vk_end_rendering() ;
+  - retourne la vue de sortie.
+- post_process() retourne cette vue.
+- L'effet est applique apres AA/upscale et avant vk_frame_resume().
+
+Validation :
+
+- avec Amount = 0, image identique (ou quasi identique) ;
+- avec Amount = 1, effet visible ;
+- effet applique avant la presentation, y compris avec FSR/SGSR et
+  SMAA/FXAA ;
+- aucune erreur de validation, pas de device loss ;
+- cout mesure avec LARECOMP_GPUPROF_AT ;
+- desactiver l'effet ne change pas l'image et ne coute rien ;
+- aucune regression sur les chemins AA/upscale existants.
+
+Difficulte : moyenne (2-3 jours). Le point delicat est le suivi de
+taille/format et le retour anticipe.
+
+
+ETAPE D — Ajouter un slider ImGui et la modification en direct
+---------------------------------------------------------------
+
+Fichiers concernes :
+
+- runtime/ui/menu.mm :
+  - settings_page() ligne 1177 : ajouter case 2: tab_shaders(); break; ;
+  - tabs_body() ligne 1199 : ajouter {"Shaders", 2, true} et l'id 2 dans
+    order[].
+- runtime/ui/option_rows.h : opt_slider() existe deja (ligne 27).
+- runtime/fx/fx_engine.cpp : fx_set_uniform_float("Amount", v).
+- runtime/settings.h : float fx_amount; (ou valeur lue depuis l'engine).
+
+Contenu :
+
+- onglet « Shaders » avec un toggle « Enabled » et un slider Amount ;
+- le slider ecrit directement la valeur de l'uniforme ;
+- rafraichissement immediat de l'image.
+
+Validation :
+
+- le slider modifie l'image en temps reel ;
+- le toggle active/desactive sans recreer le pipeline ;
+- pas de blocage du thread de rendu ;
+- l'onglet n'apparait pas si le FX n'est pas compile.
+
+Difficulte : faible a moyenne (1-2 jours).
+
+
+ETAPE E — Sauvegarder les parametres
+-------------------------------------
+
+Fichiers concernes :
+
+- runtime/settings.c :
+  - settings_load() ligne 276 et le parsing cle/valeur ligne 393+ ;
+  - settings_save_locked() ligne 443 et l'ecriture ligne 513+.
+- runtime/settings.h : champs fx_enabled, fx_amount.
+- Un fichier dedie reshade.ini peut etre ajoute plus tard ; pour la phase 1,
+  une cle dans l'INI existant suffit.
+
+Contenu :
+
+- fx_enabled = 0/1 ;
+- fx_amount = 0.5 ;
+- lecture tolerante : cle absente ou invalide -> valeur par defaut ;
+- ecriture atomique (le fichier existant est deja ecrit de facon centralisee).
+
+Validation :
+
+- la valeur survit a un redemarrage ;
+- un INI corrompu ne bloque pas le demarrage ;
+- desactiver l'effet ne laisse aucun cout GPU ;
+- l'effet est desactive automatiquement si la compilation echoue.
+
+Difficulte : faible (0,5-1 jour).
+
+
+================================================================================
+CONCLUSION
+================================================================================
+
+1. ERREURS OU APPROXIMATIONS DU RAPPORT PRECEDENT
+--------------------------------------------------
+
+ 1. Insertion avant vk_frame_resume() insuffisante. post_process() retourne a
+    la ligne 10036 avant vk_frame_suspend() si aucune AA/upscale n'est
+    active. Il faut modifier cette condition, sinon le FX ne tourne jamais
+    par defaut.
+
+ 2. Sens vertical non traite. Le VS canonique ReShade suppose une NDC Y-up.
+    Le projet utilise un viewport positif ; sans viewport negatif (ou
+    flip_vert_y = true), l'image est retournee. ReShade utilise un viewport
+    negatif (vulkan_impl_command_list.cpp:503-505).
+
+ 3. Format de sortie sRGB. « Format de l'image source » est ambigu :
+    raw_view() convertit volontairement sRGB -> UNORM. La cible FX doit etre
+    UNORM, sinon aller-retour gamma.
+
+ 4. Reutilisation des slots post_image(). Les 7 slots sont deja occupes par
+    SMAA/FSR/SGSR. Le FX doit avoir son propre pool.
+
+ 5. pName. Le nom d'entree est le nom E..., pas "main".
+
+ 6. Signature de assemble_code_for_entry_point(). Quatre parametres, pas
+    deux.
+
+ 7. alloca sous Android. <malloc.h> bionic ne fournit pas alloca ;
+    <alloca.h> est requis.
+
+ 8. append_string() exige un \n final.
+
+ 9. Storage images absentes du pool vk_alloc_set(). La phase 2 devra etendre
+    le pool ou en creer un dedie.
+
+10. Profondeur. Le point d'insertion final ne donne acces qu'a l'image
+    couleur finale. Les effets a profondeur (MXAO, DOF) necessiteront un
+    autre hook, avant l'upscale de scene, avec acces a la texture de
+    profondeur. Ce n'est pas un simple sampler supplementaire.
+
+
+2. POINTS TECHNIQUEMENT CONFIRMES
+---------------------------------
+
+- post_process() retourne bien la vue finale utilisee par le draw de
+  presentation.
+- vk_frame_suspend() / vk_frame_resume() terminent et rouvrent le rendu de
+  la swapchain avec LOAD_OP_LOAD.
+- L'insertion de passes FX entre vk_frame_suspend() et vk_frame_resume() est
+  valide.
+- Les command buffers et les images ont une duree de vie compatible avec une
+  passe FX par frame.
+- vk_defer_image() / vk_collect_dead() permettent une destruction differee
+  sure.
+- vk_full_barrier() est la barriere utilisee par les passes existantes ;
+  elle suffit en phase 1.
+- create_codegen_spirv(true, false, false, false, false) est la bonne
+  configuration, sous reserve du viewport negatif.
+- Le compilateur produit du SPIR-V 1.3 complet, avec un seul OpEntryPoint par
+  appel.
+- Les bindings sont set 0 = UBO, set 1 = samplers, set 2 = storage images.
+- Le nom d'entree est le nom E... de pass.vs_entry_point /
+  pass.ps_entry_point.
+- Le UBO est accessible via _module.uniforms (offset/taille) et
+  vk_transient_copy().
+- Le pool vk_alloc_set() contient UBO et combined image sampler ; il ne
+  contient pas storage image.
+- vk_begin_rendering() gere dynamic rendering et fallback render pass.
+- Un pipeline FX independant est possible sans casser les pipelines
+  existants.
+- Le menu ImGui est dessine apres la presentation : les FX ne l'affectent
+  pas.
+- La generation de frames appelle aussi vk_present_draw() : un FX s'y
+  appliquera aussi.
+
+
+3. RISQUES NON RESOLUS
+----------------------
+
+- Support reel des formats 10 bits comme attachment et sampled sur
+  Mali-G720.
+- Comportement des storage images et du compute + graphics dans la meme
+  soumission sur Mali.
+- Cout GPU des passes plein ecran sur Mali-G720 (bande passante LPDDR5X
+  partagee).
+- Viewport negatif sur certains drivers Mali : a tester.
+- VK_IMAGE_LAYOUT_GENERAL simultanement sampled et color attachment sur
+  Mali.
+- Compilation du compilateur ReShade FX sous Android : alloca, taille du
+  binaire, temps de compilation.
+- Thread safety et temps de compilation si le compilateur tourne sur le
+  thread de rendu.
+- Gestion des includes, permutations de resolution et cache disque.
+- Mapping complet des etats de sampler FX (filter/address modes) vers
+  Vulkan.
+- Acces a la profondeur pour les effets qui en dependent.
+- Licences heterogenes des shaders tiers (MXAO en CC BY-NC-ND 3.0).
+
+
+4. TOUTE PREMIERE MODIFICATION RECOMMANDEE
+------------------------------------------
+
+Ne pas toucher au rendu. La premiere modification doit etre uniquement
+l'etape A :
+
+ 1. Ajouter third_party/reshadefx/ avec les 16 fichiers, spirv.hpp,
+    GLSL.std.450.h et les licences.
+ 2. Ajouter runtime/fx/fx_compiler.cpp/.hpp (aucune dependance Vulkan).
+ 3. Ajouter la cible CMake et le patch #include <alloca.h>.
+ 4. Ajouter un autotest derriere LARECOMP_FX_TEST=1 qui compile un
+    Example.fx embarque et logge les tailles de blobs.
+
+C'est la plus petite modification qui prouve le point le plus risque — la
+compilation Android du compilateur — sans modifier exec.c, device.c, l'UI ou
+les settings. Elle permet aussi de valider les blobs avec spirv-val sur
+l'hote avant d'ecrire la moindre ligne de Vulkan.
+
+
+5. DIFFICULTE ESTIMEE
+---------------------
+
+    Etape                              | Difficulte        | Estimation
+    -----------------------------------+-------------------+------------
+    A — Compiler sous Android          | Moyenne           | 2-4 jours
+    B — Pipeline Vulkan de test        | Moyenne a elevee  | 3-5 jours
+    C — Premier effet sur l'image      | Moyenne           | 2-3 jours
+    D — Slider ImGui                   | Faible a moyenne  | 1-2 jours
+    E — Sauvegarde                     | Faible            | 0,5-1 jour
+
+Total phase 1 : environ 9-15 jours pour un developpeur connaissant deja le
+backend, hors moteur FX complet et hors effets tiers.
+
+================================================================================
+FIN DU RAPPORT
+================================================================================

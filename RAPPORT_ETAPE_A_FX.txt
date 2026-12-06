@@ -1,0 +1,509 @@
+================================================================================
+RAPPORT FINAL — ÉTAPE A
+INTÉGRATION DU COMPILATEUR RESHADE FX SOUS ANDROID
+Projet : BOTWRecompAndroid
+Date   : 2026-12-06
+================================================================================
+
+
+SOMMAIRE
+--------
+1. Branche et commit parent
+2. Fichiers ajoutés ou modifiés
+3. Sources et licences
+4. Adaptations Android
+5. Résultats du test de compilation FX
+6. Entry points SPIR-V : noms et tailles
+7. Erreurs et avertissements
+8. Problèmes restants et limites
+Annexe : commandes de reproduction
+
+
+================================================================================
+1. BRANCHE ET COMMIT PARENT
+================================================================================
+
+Branche de travail :
+    feature/reshade-fx-engine
+
+Branche de départ :
+    restore/upstream-original
+
+Commit parent (base de la branche) :
+    56515ae8466320176baa63b64ea7298ed94cc2d1
+    "ci: normalize certificate digest before comparison"
+
+Commit de l'étape A :
+    9f0c54992e07e2df16fb06adeeb42f88daf4f0f4
+    "fx: vendor ReShade FX compiler and add Android SPIR-V self-test"
+
+Vérifications :
+    - HEAD descend bien de restore/upstream-original.
+    - restore/upstream-original n'a pas été modifié : il pointe toujours sur
+      56515ae8466320176baa63b64ea7298ed94cc2d1.
+    - Aucune fusion dans restore/upstream-original.
+    - Aucune branche ni sauvegarde supprimée.
+
+
+================================================================================
+2. FICHIERS AJOUTÉS OU MODIFIÉS
+================================================================================
+
+Le commit 9f0c549 contient 28 fichiers : 26 ajouts et 2 modifications.
+
+2.1 Fichiers modifiés
+---------------------
+
+android/botwrecompandroid/app/src/main/cpp/CMakeLists.txt
+    - cible statique reshadefx (third_party/reshadefx/*.cpp) ;
+    - include dirs et C++17 ;
+    - sources runtime/fx/*.cpp ajoutées à libmain.so ;
+    - génération de fx_example_source.h depuis runtime/fx/Example.fx ;
+    - link de reshadefx dans main.
+
+runtime/platform/android.c
+    - include de ../fx/fx_test.h ;
+    - appel de fx_selftest_if_requested() dans plat_init(), après
+      log_to_logcat(), donc avant la création du thread de rendu.
+
+2.2 Fichiers ajoutés — wrapper, test et shader
+----------------------------------------------
+
+runtime/fx/fx_compiler.hpp
+runtime/fx/fx_compiler.cpp
+runtime/fx/fx_test.h
+runtime/fx/fx_test.cpp
+runtime/fx/Example.fx
+
+2.3 Fichiers ajoutés — compilateur ReShade FX (16 fichiers)
+-----------------------------------------------------------
+
+third_party/reshadefx/effect_codegen.hpp
+third_party/reshadefx/effect_codegen_spirv.cpp
+third_party/reshadefx/effect_expression.cpp
+third_party/reshadefx/effect_expression.hpp
+third_party/reshadefx/effect_lexer.cpp
+third_party/reshadefx/effect_lexer.hpp
+third_party/reshadefx/effect_module.hpp
+third_party/reshadefx/effect_parser.hpp
+third_party/reshadefx/effect_parser_exp.cpp
+third_party/reshadefx/effect_parser_stmt.cpp
+third_party/reshadefx/effect_preprocessor.cpp
+third_party/reshadefx/effect_preprocessor.hpp
+third_party/reshadefx/effect_symbol_table.cpp
+third_party/reshadefx/effect_symbol_table.hpp
+third_party/reshadefx/effect_symbol_table_intrinsics.inl
+third_party/reshadefx/effect_token.hpp
+
+2.4 Fichiers ajoutés — headers SPIR-V et licences
+-------------------------------------------------
+
+third_party/reshadefx/spirv.hpp
+third_party/reshadefx/GLSL.std.450.h
+third_party/reshadefx/LICENSE-ReShade.txt
+third_party/reshadefx/LICENSE-SPIRV-Headers.txt
+third_party/reshadefx/README.md
+
+2.5 Fichiers volontairement non modifiés
+----------------------------------------
+
+runtime/nvn/vulkan/exec.c
+runtime/nvn/vulkan/device.c
+runtime/ui/*
+runtime/settings.c
+runtime/settings.h
+post_process()
+Aucun pipeline Vulkan FX, aucun onglet Shaders, aucun slider, aucun import
+SAF, aucun preset, aucune texture FX, aucun effet tiers.
+
+Le rapport d'audit AUDIT_FX_FAISABILITE.txt reste non suivi (untracked) et ne
+fait pas partie du commit de l'étape A.
+
+
+================================================================================
+3. SOURCES ET LICENCES
+================================================================================
+
+3.1 Compilateur ReShade FX
+--------------------------
+
+Dépôt   : https://github.com/crosire/reshade
+Commit  : e613e4daccf26a12c80d95603cc6a8a0cb11e67c
+Dossier : source/
+Licence : BSD 3-Clause
+Fichier : third_party/reshadefx/LICENSE-ReShade.txt
+
+Les 16 fichiers listés en 2.3 ont été vérifiés octet par octet contre le
+contenu du dépôt à ce commit exact. Un seul fichier diffère volontairement :
+effect_symbol_table.cpp (patch Android alloca, voir section 4).
+
+Aucun backend HLSL, GLSL, DXBC ou DXIL n'a été vendorisé. Aucun runtime
+ReShade, aucune GUI ReShade et aucun shader tiers n'ont été ajoutés.
+
+3.2 SPIRV-Headers
+-----------------
+
+Dépôt   : https://github.com/KhronosGroup/SPIRV-Headers
+Commit  : 7845730cab6ebbdeb621e7349b7dc1a59c3377be
+Fichiers : include/spirv/unified1/spirv.hpp
+           include/spirv/unified1/GLSL.std.450.h
+Licence : MIT / Khronos
+Fichier : third_party/reshadefx/LICENSE-SPIRV-Headers.txt
+
+Les deux headers ont été vérifiés identiques au commit (MD5 identiques aux
+fichiers récupérés depuis GitHub).
+
+3.3 Documentation
+-----------------
+
+third_party/reshadefx/README.md indique :
+    - le dépôt source ;
+    - le commit exact ;
+    - les licences ;
+    - le patch Android ;
+    - la configuration du codegen ;
+    - l'absence de dépendance Windows/Direct3D.
+
+Les en-têtes de copyright d'origine des fichiers du compilateur sont conservés.
+
+
+================================================================================
+4. ADAPTATIONS ANDROID
+================================================================================
+
+Une seule adaptation a été appliquée au code du compilateur, dans
+third_party/reshadefx/effect_symbol_table.cpp :
+
+    #include <cassert>
+    #include <malloc.h> // alloca
+    #if defined(__ANDROID__)
+    #include <alloca.h> // alloca (bionic's <malloc.h> does not declare it)
+    #endif
+    #include <algorithm> // std::upper_bound, std::sort
+
+Raison : sur bionic (NDK 30), <malloc.h> ne déclare pas alloca. Le header
+<alloca.h> du NDK définit alloca(size) comme __builtin_alloca(size).
+
+Aucune autre modification du compilateur n'a été faite.
+
+Configuration de compilation :
+    - C++17 ;
+    - NDK 30.0.16248370 ;
+    - minSdk 30 ;
+    - arm64-v8a ;
+    - aucune dépendance Windows, Direct3D ou OpenGL ;
+    - std::filesystem et std::from_chars fournis par la libc++ du NDK.
+
+Le wrapper utilise exactement :
+
+    reshadefx::create_codegen_spirv(true, false, false, false, false)
+
+Donc :
+    - vulkan_semantics = true ;
+    - debug_info = false ;
+    - uniforms_to_spec_constants = false (les uniforms restent dans l'UBO) ;
+    - enable_16bit_types = false ;
+    - flip_vert_y = false.
+
+Le test est appelé depuis plat_init() :
+
+    void plat_init(void) {
+        log_to_logcat();
+        (void)fx_selftest_if_requested();
+    }
+
+plat_init() est appelé par main() avant la création du thread de rendu. Si
+LARECOMP_FX_TEST n'est pas exactement "1", fx_selftest_if_requested() retourne
+immédiatement 0 et ne fait aucun travail FX.
+
+Le shader Example.fx est embarqué à la compilation : CMake lit
+runtime/fx/Example.fx et génère fx_example_source.h dans le répertoire de build.
+Aucun fichier n'est lu sur le stockage Android au démarrage.
+
+
+================================================================================
+5. RÉSULTATS DU TEST DE COMPILATION FX
+================================================================================
+
+5.1 Build Android via GitHub Actions
+------------------------------------
+
+Workflow utilisé : .github/workflows/tests.yml (workflow existant)
+Run             : 47700057676
+URL             : https://github.com/XxUnkownxX387/Zelda-botw/actions/runs/47700057676
+Branche         : feature/reshade-fx-engine
+Commit construit: 9f0c54992e07e2df16fb06adeeb42f88daf4f0f4
+
+Résultat :
+    BUILD SUCCESSFUL in 4m 3s
+    Task :app:assembleDebug
+    lib/arm64-v8a/libmain.so = 6 240 664 octets
+
+L'APK complet a été produit et les vérifications du workflow ont réussi :
+    - OK: libavcodec.so and gen/python present
+    - OK: package identity matches
+    - OK: signature certificate matches
+
+Artefact :
+    nom      : botwrecompandroid-debug-full
+    taille   : 102 079 844 octets
+    id       : 16008383718
+
+Le log du workflow contient la compilation de third_party/reshadefx et
+l'édition de liens de libmain.so. Deux avertissements non bloquants sont
+présents (voir section 7).
+
+5.2 Test hôte (compilation native)
+----------------------------------
+
+Les mêmes sources (third_party/reshadefx + runtime/fx) ont été compilées et
+exécutées sur l'hôte avec g++ 14.2.0, C++17.
+
+Sortie :
+
+    [fx-test] LARECOMP_FX_TEST=1: compiling Example.fx
+    [fx-test] OK: 1 technique(s), 1 pass(es)
+    [fx-test] uniforms: 1, UBO size: 4 bytes
+    [fx-test]   uniform Amount: offset 0, size 4
+    [fx-test] technique Example, pass (unnamed)
+    [fx-test]   VS entry point: E__VS, blob: 2112 bytes (528 words)
+    [fx-test]   PS entry point: E__PS, blob: 1948 bytes (487 words)
+    [fx-test] PASS
+
+Code de sortie : 0.
+
+5.3 Test Android arm64 autonome
+-------------------------------
+
+Un binaire de test a été compilé pour aarch64-linux-android30 avec le sysroot
+du NDK 30, puis exécuté directement sur le téléphone (bionic, arm64).
+
+Sortie identique :
+
+    [fx-test] LARECOMP_FX_TEST=1: compiling Example.fx
+    [fx-test] OK: 1 technique(s), 1 pass(es)
+    [fx-test] uniforms: 1, UBO size: 4 bytes
+    [fx-test]   uniform Amount: offset 0, size 4
+    [fx-test] technique Example, pass (unnamed)
+    [fx-test]   VS entry point: E__VS, blob: 2112 bytes (528 words)
+    [fx-test]   PS entry point: E__PS, blob: 1948 bytes (487 words)
+    [fx-test] PASS
+
+Code de sortie : 0.
+
+5.4 Test du libmain.so exact de l'APK
+-------------------------------------
+
+L'environnement d'exécution est le téléphone lui-même, mais sans ADB ni root :
+les commandes am/pm sont refusées par Android (l'UID de l'application hôte ne
+permet pas d'installer ou de lancer une autre application). Le lancement
+complet de l'APK n'a donc pas pu être automatisé ici.
+
+Pour valider le binaire réellement produit par GitHub Actions, libmain.so a été
+extrait de l'APK, chargé sur le téléphone avec un petit harnais arm64, puis sa
+fonction plat_init() — exactement celle appelée par main() — a été invoquée avec
+LARECOMP_FX_TEST=1.
+
+Logcat (extrait) :
+
+    12-06 22:08:33.256 14756 14757 I BOTWRecompAndroid: [fx-test] LARECOMP_FX_TEST=1: compiling Example.fx
+    12-06 22:08:33.257 14756 14757 I BOTWRecompAndroid: [fx-test] OK: 1 technique(s), 1 pass(es)
+    12-06 22:08:33.258 14756 14757 I BOTWRecompAndroid: [fx-test] uniforms: 1, UBO size: 4 bytes
+    12-06 22:08:33.258 14756 14757 I BOTWRecompAndroid: [fx-test]   uniform Amount: offset 0, size 4
+    12-06 22:08:33.258 14756 14757 I BOTWRecompAndroid: [fx-test] technique Example, pass (unnamed)
+    12-06 22:08:33.258 14756 14757 I BOTWRecompAndroid: [fx-test]   VS entry point: E__VS, blob: 2112 bytes (528 words)
+    12-06 22:08:33.259 14756 14757 I BOTWRecompAndroid: [fx-test]   PS entry point: E__PS, blob: 1948 bytes (487 words)
+    12-06 22:08:33.260 14756 14757 I BOTWRecompAndroid: [fx-test] PASS
+    12-06 22:08:33.260 14756 14757 I BOTWRecompAndroid: plat_init returned (enabled, dump=...)
+
+Le binaire contient bien :
+    - fx_selftest_if_requested (symbole exporté) ;
+    - fx::compile_fx ;
+    - reshadefx::create_codegen_spirv(bool,bool,bool,bool,bool) ;
+    - les chaînes [fx-test], LARECOMP_FX_TEST et Example.fx.
+
+5.5 Validation des blobs avec spirv-val
+---------------------------------------
+
+Les blobs produits par les trois exécutions (hôte, Android autonome, plat_init
+du libmain.so de l'APK) sont identiques deux à deux :
+
+    VS : 8f6ea1c7f74667de43e5a2e5ea020c42  (2112 octets)
+    PS : f09b7d9754851dd05f10864b1b2b60a6  (1948 octets)
+
+Validation hôte :
+
+    spirv-val --target-env vulkan1.1 fx_pass0_vs.spv  -> VALID
+    spirv-val --target-env vulkan1.1 fx_pass0_ps.spv  -> VALID
+
+Les modules sont du SPIR-V 1.3 (0x00010300), complets, avec un seul
+OpEntryPoint par module. L'inspection confirme :
+
+    VS : OpEntryPoint Vertex "E__VS"
+    PS : OpEntryPoint Fragment "E__PS"
+
+    UBO       : DescriptorSet 0, Binding 0
+    Sampler   : DescriptorSet 1, Binding 0
+    Uniform   : Amount, offset 0, taille 4
+    UBO total : 4 octets
+
+5.6 Test sans le flag
+---------------------
+
+Sans LARECOMP_FX_TEST, plat_init() du libmain.so de l'APK a été appelé sur le
+téléphone. Logcat ne contient aucune ligne [fx-test] pour ce processus :
+
+    12-06 22:08:03.767 14089 14098 I BOTWRecompAndroid: [android] guest window ...
+    12-06 22:08:03.770 14089 14098 I BOTWRecompAndroid: plat_init returned (disabled)
+
+Donc aucun travail FX n'est effectué quand le flag est absent.
+
+5.7 Test d'erreur
+-----------------
+
+Un shader volontairement invalide a été compilé pour vérifier la propagation
+des erreurs :
+
+    Bad.fx(3, 55): error X3004: undeclared identifier 'MissingSymbol'
+
+Le compilateur retourne ok=0, l'erreur est lisible, et il n'y a pas de crash.
+
+
+================================================================================
+6. ENTRY POINTS SPIR-V : NOMS ET TAILLES
+================================================================================
+
+Technique        : Example
+Passes           : 1 (pass anonyme)
+Vertex entry     : E__VS
+Vertex blob      : 2 112 octets (528 mots de 32 bits)
+Pixel entry      : E__PS
+Pixel blob       : 1 948 octets (487 mots de 32 bits)
+
+Uniforms         : 1
+    Amount : offset 0, taille 4 octets
+UBO total        : 4 octets
+Version SPIR-V   : 1.3 (0x00010300)
+Validation       : spirv-val --target-env vulkan1.1 : VALID (VS et PS)
+
+Les noms "main" ne sont jamais utilisés. Le wrapper lit
+pass.vs_entry_point et pass.ps_entry_point, assemble chaque module
+séparément, puis vérifie que l'OpEntryPoint contenu dans chaque blob
+correspond bien au nom attendu.
+
+
+================================================================================
+7. ERREURS ET AVERTISSEMENTS
+================================================================================
+
+7.1 Erreurs de compilation
+--------------------------
+
+Aucune. Le build GitHub Actions est terminé avec BUILD SUCCESSFUL.
+
+7.2 Avertissements du compilateur ReShade FX
+--------------------------------------------
+
+Deux avertissements upstream, non bloquants, apparaissent dans le log du
+build Android :
+
+    third_party/reshadefx/effect_preprocessor.cpp:168:50:
+        warning: loop variable 'cache_entry' ... [-Wrange-loop-construct]
+
+    third_party/reshadefx/effect_symbol_table_intrinsics.inl:914:16:
+        warning: suggest braces around initialization of subobject
+        [-Wmissing-braces]
+
+Ils n'empêchent ni la compilation ni l'exécution. Le code du compilateur n'a
+pas été modifié pour les corriger, conformément à la consigne de ne pas
+modifier inutilement le code original.
+
+7.3 Erreur volontaire de test
+-----------------------------
+
+    Bad.fx(3, 55): error X3004: undeclared identifier 'MissingSymbol'
+
+C'est le résultat attendu du test d'erreur : le message est clair et le
+processus ne plante pas.
+
+7.4 Limite de validation
+------------------------
+
+Le lancement complet de l'APK (installation + démarrage de l'activité) n'a pas
+été exécuté dans cet environnement, faute d'ADB/root. Ce qui a été exécuté est
+le plat_init() du libmain.so exact produit par GitHub Actions, sur le
+téléphone. Le seul point non couvert est donc le démarrage complet de
+l'application, pas le chemin FX lui-même.
+
+
+================================================================================
+8. PROBLÈMES RESTANTS ET LIMITES
+================================================================================
+
+1. Démarrage complet de l'APK non testé ici.
+   L'APK est construit et son libmain.so exécute plat_init() correctement sur
+   le téléphone. L'installation et le lancement de l'activité restent à faire
+   sur un appareil avec ADB ou avec l'interface Android.
+
+2. Aucun pipeline Vulkan FX.
+   C'est volontaire : l'étape A ne fait que compiler et valider le SPIR-V.
+   Aucun changement de rendu, aucun hook dans post_process(), aucun appel
+   Vulkan FX.
+
+3. Le wrapper ne gère que les passes graphiques avec un vertex shader et un
+   pixel shader. Les passes compute, les storage images, les render targets
+   multiples, les blends, les mipmaps et les includes ne sont pas exposés à
+   cette étape.
+
+4. Le shader Example.fx est le seul shader compilé. Aucun shader tiers n'a été
+   ajouté.
+
+5. Le test est déclenché uniquement par LARECOMP_FX_TEST=1. Aucun réglage, UI
+   ou fichier de paramètres n'a été modifié.
+
+6. Le compilateur produit du SPIR-V 1.3, compatible Vulkan 1.1+. minSdk 30
+   garantit Vulkan 1.1 sur Android 11+, donc c'est compatible avec la cible
+   actuelle.
+
+7. Les deux avertissements upstream listés en 7.2 restent présents. Ils sont
+   sans effet sur le résultat.
+
+8. Le rapport AUDIT_FX_FAISABILITE.txt et ce rapport ne sont pas commités ;
+   ils restent des documents de travail non suivis.
+
+
+================================================================================
+ANNEXE : COMMANDES DE REPRODUCTION
+================================================================================
+
+Build APK (workflow existant) :
+
+    gh workflow run tests.yml --ref feature/reshade-fx-engine \
+        -R XxUnkownxX387/Zelda-botw
+
+Test FX dans l'application (sur un appareil avec ADB) :
+
+    adb shell am start \
+        -n com.botwrecomp.android.test/com.botwrecompandroid.BOTWRecompAndroidActivity \
+        --es env LARECOMP_FX_TEST=1
+
+Puis :
+
+    adb logcat | grep '\[fx-test\]'
+
+Résultat attendu :
+
+    [fx-test] OK: 1 technique(s), 1 pass(es)
+    [fx-test]   VS entry point: E__VS, blob: 2112 bytes (528 words)
+    [fx-test]   PS entry point: E__PS, blob: 1948 bytes (487 words)
+    [fx-test] PASS
+
+Validation des blobs (hôte) :
+
+    spirv-val --target-env vulkan1.1 fx_pass0_vs.spv
+    spirv-val --target-env vulkan1.1 fx_pass0_ps.spv
+
+
+================================================================================
+FIN DU RAPPORT
+================================================================================

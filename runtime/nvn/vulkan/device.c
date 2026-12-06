@@ -11,6 +11,7 @@
 #include <android/native_window.h>
 #include <dlfcn.h>
 #include <sys/system_properties.h>
+#include "../../fx/fx_vk.h"
 #endif
 
 #include "../../benchmark_perf.h"
@@ -2384,6 +2385,11 @@ void ui_window_init(void) {
     create_swapchain();
     vk_exec_init();
     vk_shaders_init();
+#ifdef __ANDROID__
+    // ReShade FX -> Vulkan self-test (step B): does nothing unless LARECOMP_FX_VK_TEST=1. The game's threads are still
+    // waiting for ui_ready (set by ui_run), so this offscreen run owns the device and the queue.
+    (void)fx_vk_selftest_if_requested();
+#endif
 #ifdef __ANDROID__
     vk_watchdog_start();  // (watchdog.c: says where the game stops, if it does - issue #401)
 #endif
