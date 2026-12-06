@@ -154,7 +154,12 @@ jobs:
           echo "=== CERT: $APK ==="
           CERTS=$($ANDROID_HOME/build-tools/35.0.0/apksigner verify --print-certs "$APK")
           echo "$CERTS"
-          if ! echo "$CERTS" | grep -qi "$EXPECTED_CERT_SHA256"; then
+          # apksigner prints the digest lowercase, without colons; normalize both sides
+          EXPECTED_NORM=$(echo "$EXPECTED_CERT_SHA256" | tr -d ':' | tr 'A-F' 'a-f')
+          CERT_NORM=$(echo "$CERTS" | sed -n "s/.*certificate SHA-256 digest: *//p" | tr -d ':' | tr 'A-F' 'a-f')
+          echo "expected=$EXPECTED_NORM"
+          echo "actual  =$CERT_NORM"
+          if [ "$CERT_NORM" != "$EXPECTED_NORM" ]; then
             echo "ERROR: certificate SHA-256 does not match the expected custom debug certificate"
             exit 1
           fi
