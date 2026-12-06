@@ -832,6 +832,14 @@ static void tab_display(void) {
                "blends only along them, so textures stay sharp. FXAA: a single, cheaper pass that also softens the image "
                "a little. Most useful at a lower internal resolution.");
 #ifdef __ANDROID__
+    // ReShade FX experimental test (Example.fx: lerps to grayscale)
+    if (opt_toggle("FX Game Test", &g_settings.fx_game_test, false,
+                   "Runs the experimental ReShade FX shader on the game image. "
+                   "The picture becomes grayscale (Amount = 1.0). The HUD is also affected. "
+                   "The ImGui menu stays normal. Off by default. Applies at once."))
+        settings_save();
+#endif
+#ifdef __ANDROID__
     opt_toggle("Sync lag", &g_settings.sync_lag, true,
                "The game starts its next frame while the GPU still finishes the last one: a few more fps. What the game reads "
                "back from the GPU then comes a frame late, and Link's legs can sink into the ground while he stands "
