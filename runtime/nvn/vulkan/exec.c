@@ -29,6 +29,7 @@
 #include "vk.h"
 #ifdef __ANDROID__
 #include "bc_astc_policy.h"
+#include "../../fx/fx_vk.h"
 #endif
 #define CBWIN_SPAN_TYPE
 typedef VkSpan CbwinSpan;
@@ -10162,7 +10163,46 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
 // Inside the window image's rendering (device.c vk_frame_begin): the game image into (vx, vy, vw, vh).
 void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh, const float pv[8]) {
     if (!b || !b->image || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) return;
+
+    // Post-process (AA, upscaling) first
     VkImageView src = post_process(cb, b, pv[6] > 0 ? vw / pv[6] : vw, pv[7] > 0 ? vh / pv[7] : vh);
+
+#ifdef __ANDROID__
+    // ReShade FX integration (step C): apply Example.fx if LARECOMP_FX_GAME_TEST=1
+    static FxVkContext *fx_ctx = nullptr;
+    static uint32_t fx_width = 0, fx_height = 0;
+    static VkFormat fx_src_format = VK_FORMAT_UNDEFINED;
+    const char *fx_enabled = getenv("LARECOMP_FX_GAME_TEST");
+    if (fx_enabled && strcmp(fx_enabled, "1") == 0) {
+        if (!fx_ctx || fx_width != b->width || fx_height != b->height || fx_src_format != b->format) {
+            if (fx_ctx) {
+                fx_vk_cleanup(fx_ctx);
+                fx_ctx = nullptr;
+            }
+            fx_ctx = fx_vk_init(b->format, b->width, b->height);
+            if (fx_ctx) {
+                fx_width = b->width;
+                fx_height = b->height;
+                fx_src_format = b->format;
+                LOG("[fx-vk] game integration enabled: %ux%u format=%d\n", b->width, b->height, b->format);
+            } else {
+                LOG("[fx-vk] game integration init failed, disabling\n");
+            }
+        }
+        if (fx_ctx) {
+            VkImageView fx_out = fx_vk_execute(cb, fx_ctx, src, 1.0f);  // Amount = 1.0 (full grayscale)
+            if (fx_out != VK_NULL_HANDLE) {
+                src = fx_out;  // Use FX output for present
+            }
+        }
+    } else if (fx_ctx) {
+        fx_vk_cleanup(fx_ctx);
+        fx_ctx = nullptr;
+        fx_width = fx_height = 0;
+        fx_src_format = VK_FORMAT_UNDEFINED;
+    }
+#endif
+
     VkPipeline p = present_pipeline(g_vk.sc_format);
     if (!p || !vk_rendering_active()) return;
     VkDescriptorSet ds = vk_alloc_set(present_set_layout);
