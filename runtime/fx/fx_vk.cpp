@@ -19,6 +19,7 @@
 
 #include "../nvn/vulkan/vk.h"
 #include "../rt.h"
+#include "../settings.h"
 
 #include <cmath>
 #include <cstdio>
@@ -705,9 +706,14 @@ FxVkContext *fx_vk_init(VkFormat src_format, uint32_t width, uint32_t height) {
         return nullptr;
     }
 
-    const char *enabled = getenv("LARECOMP_FX_GAME_TEST");
-    if (enabled == nullptr || strcmp(enabled, "1") != 0) {
-        LOG("[fx-vk] LARECOMP_FX_GAME_TEST not set: FX disabled\n");
+    // Check settings first (persistent, no root needed), then env var (for testing)
+    bool enabled = g_settings.fx_game_test;
+    if (!enabled) {
+        const char *env = getenv("LARECOMP_FX_GAME_TEST");
+        if (env && strcmp(env, "1") == 0) enabled = true;
+    }
+    if (!enabled) {
+        LOG("[fx-vk] fx_game_test not enabled: FX disabled\n");
         return nullptr;
     }
 

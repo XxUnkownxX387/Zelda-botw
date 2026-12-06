@@ -66,6 +66,7 @@ typedef struct {
     bool core_turns;      // Android: the threads of each core take turns, not only core 0's (kernel.c core0_init: mask 7,
                           // as LARECOMP_CORE_LOCKS=7, which overrides it; #401; experimental, off by default)
     bool files_in_place;  // Android: a setup reads the picked romfs/ where it is, no copy (services/fs.c); off by default
+    bool fx_game_test;    // ReShade FX test: run Example.fx on the game image (off by default; experimental)
     bool sync_lag;        // Android: the game's next frame overlaps the GPU's last (nvn/objects.c nvnSyncWait); on by default
     int low_ram;          // RAM saving (vulkan/exec.c vk_low_ram): -1 automatic (devices up to 4 GB), 1 on, 0 off; read once,
                           // as the app starts

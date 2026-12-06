@@ -30,6 +30,7 @@
 #ifdef __ANDROID__
 #include "bc_astc_policy.h"
 #include "../../fx/fx_vk.h"
+#include "../../settings.h"
 #endif
 #define CBWIN_SPAN_TYPE
 typedef VkSpan CbwinSpan;
@@ -10168,12 +10169,14 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
     VkImageView src = post_process(cb, b, pv[6] > 0 ? vw / pv[6] : vw, pv[7] > 0 ? vh / pv[7] : vh);
 
 #ifdef __ANDROID__
-    // ReShade FX integration (step C): apply Example.fx if LARECOMP_FX_GAME_TEST=1
+    // ReShade FX integration (step C): apply Example.fx if fx_game_test=1 in settings
     static FxVkContext *fx_ctx = NULL;
     static uint32_t fx_width = 0, fx_height = 0;
     static VkFormat fx_src_format = VK_FORMAT_UNDEFINED;
-    const char *fx_enabled = getenv("LARECOMP_FX_GAME_TEST");
-    if (fx_enabled && strcmp(fx_enabled, "1") == 0) {
+    static bool fx_was_enabled = false;
+    bool fx_enabled = g_settings.fx_game_test;
+
+    if (fx_enabled) {
         if (!fx_ctx || fx_width != b->width || fx_height != b->height || fx_src_format != b->format) {
             if (fx_ctx) {
                 fx_vk_cleanup(fx_ctx);
@@ -10195,11 +10198,15 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
                 src = fx_out;  // Use FX output for present
             }
         }
-    } else if (fx_ctx) {
+        fx_was_enabled = true;
+    } else if (fx_was_enabled && fx_ctx) {
+        // Setting was disabled: clean up
         fx_vk_cleanup(fx_ctx);
         fx_ctx = NULL;
         fx_width = fx_height = 0;
         fx_src_format = VK_FORMAT_UNDEFINED;
+        fx_was_enabled = false;
+        LOG("[fx-vk] game integration disabled via settings\n");
     }
 #endif
 
