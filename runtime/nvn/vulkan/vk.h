@@ -79,6 +79,9 @@ void vk_shader_build_report(const char *where);
 
 // ---- rendering: dynamic rendering, or classic render passes without it (rpcompat.c)
 // colors / ds_format: the attachments' view formats (VK_FORMAT_UNDEFINED: an unused slot), as the pipelines get them
+#ifdef __cplusplus
+extern "C" {
+#endif
 bool vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
                         VkSampleCountFlagBits samples);
 void vk_end_rendering(VkCommandBuffer cb);
@@ -91,6 +94,9 @@ void vk_pass_ring_dump(void);
 VkRenderPass vk_rp_compat(uint32_t ncolor, const VkFormat *colors, VkFormat depth, VkFormat stencil, VkSampleCountFlagBits samples);
 void vk_rp_forget_view(VkImageView v);  // (a view destroyed: the framebuffers holding it go)
 void vk_rp_collect(uint64_t done_seq);
+#ifdef __cplusplus
+}
+#endif
 
 // ---- submissions (exec.c)
 // Work is recorded into the current command buffer; uploads go into a separate one that runs first.
