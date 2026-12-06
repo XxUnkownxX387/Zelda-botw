@@ -32,6 +32,7 @@
 #include "../paths.h"
 #include "../platform.h"
 #include "../rt.h"
+#include "../fx/fx_test.h"
 #include "../../android/common/guest_window.h"
 
 uint64_t g_guest_lo;  // the window's start (rt.h GUEST_LO), set by plat_reserve_guest before main()
@@ -564,7 +565,12 @@ void plat_thread_realtime(uint64_t period_ns) {
 }
 
 // ---- process
-void plat_init(void) { log_to_logcat(); }
+void plat_init(void) {
+    log_to_logcat();
+    // Compiler self-test only: no work at all unless LARECOMP_FX_TEST=1. This runs before the emulator creates its
+    // render thread, and it never touches Vulkan or the game image.
+    (void)fx_selftest_if_requested();
+}
 
 // "The executable": a file in the folder the app copies its shipped resources to (internal storage, files/res: the
 // Baloo font, the icon, ...), so runtime/paths.c finds them next to it as on the desktop. Native libraries stay in

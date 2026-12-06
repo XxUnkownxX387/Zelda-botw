@@ -24,6 +24,25 @@ set_target_properties(SDL3 PROPERTIES IMPORTED_LOCATION ${DEPS}/lib/libSDL3.so)
 add_library(shaderc_shared SHARED IMPORTED)
 set_target_properties(shaderc_shared PROPERTIES IMPORTED_LOCATION ${DEPS}/lib/libshaderc_shared.so)
 
+# ReShade FX compiler (third_party/reshadefx): source-only vendoring, BSD-3-Clause. See its README.md.
+file(GLOB RESHADEFX_SRC CONFIGURE_DEPENDS ${R}/third_party/reshadefx/*.cpp)
+add_library(reshadefx STATIC ${RESHADEFX_SRC})
+set_target_properties(reshadefx PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(reshadefx PUBLIC ${R}/third_party/reshadefx)
+target_compile_features(reshadefx PUBLIC cxx_std_17)
+target_compile_options(reshadefx PRIVATE -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Wno-format)
+
+# FX compiler wrapper and self-test (runtime/fx), plus the embedded Example.fx source. The test does nothing unless
+# LARECOMP_FX_TEST=1 (runtime/fx/fx_test.cpp).
+set(FX_DIR ${R}/runtime/fx)
+file(GLOB FX_SRC CONFIGURE_DEPENDS ${FX_DIR}/*.cpp)
+set(FX_GEN_DIR ${CMAKE_BINARY_DIR}/generated/fx)
+file(MAKE_DIRECTORY ${FX_GEN_DIR})
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${FX_DIR}/Example.fx)
+file(READ ${FX_DIR}/Example.fx FX_EXAMPLE_SOURCE)
+file(WRITE ${FX_GEN_DIR}/fx_example_source.h
+    "// Generated from runtime/fx/Example.fx by CMake. Do not edit.\n#pragma once\nstatic const char kFxExampleSource[] = R\"FX(\n${FX_EXAMPLE_SOURCE})FX\";\n")
+
 file(GLOB RT_SRC CONFIGURE_DEPENDS ${R}/runtime/*.c ${R}/runtime/hle/*.c ${R}/runtime/services/*.c ${R}/runtime/nvn/*.c
      ${R}/runtime/nvn/maxwell/*.c)
 # FFmpeg (android/deps/build_ffmpeg.sh): the game's movies and the start screen's background; without it, neither
@@ -54,7 +73,7 @@ set(IMGUI_SRC ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.c
 
 add_library(coop_opus STATIC IMPORTED)
 set_target_properties(coop_opus PROPERTIES IMPORTED_LOCATION "${DEPS}/lib/libopus.a")
-add_library(main SHARED ${R}/runtime/platform/android_voice_opus.c ${RT_SRC} ${R}/runtime/platform/android.c ${VK_SRC} ${UI_SRC} ${IMGUI_SRC}
+add_library(main SHARED ${R}/runtime/platform/android_voice_opus.c ${RT_SRC} ${R}/runtime/platform/android.c ${VK_SRC} ${UI_SRC} ${FX_SRC} ${IMGUI_SRC}
             ${DEPS}/volk/volk.c ${R}/android/common/guest_window.c ${R}/runtime/native_gate.S)
 # the UI sources are plain C++ apart from __APPLE__ blocks (compiled as C++ on Android)
 set_source_files_properties(${UI_SRC} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xc++")
@@ -67,7 +86,8 @@ add_dependencies(main benchmark_commit)
 target_include_directories(main PRIVATE ${CMAKE_BINARY_DIR}/benchmark)
 
 target_include_directories(main PRIVATE ${R}/runtime ${R}/runtime/nvn ${IMGUI} ${IMGUI}/backends ${DEPS}/include
-                           ${DEPS}/volk ${BOTW_GEN_DIR} ${R}/third_party/smaa/Textures ${R}/android/common)
+                           ${DEPS}/volk ${BOTW_GEN_DIR} ${R}/third_party/smaa/Textures ${R}/android/common
+                           ${FX_DIR} ${FX_GEN_DIR})
 target_compile_definitions(main PRIVATE
     VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR IMGUI_IMPL_VULKAN_USE_VOLK   # Vulkan from the loaded driver (volk)
     VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
@@ -80,6 +100,6 @@ endif()
 # game thread's time
 target_compile_options(main PRIVATE -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Wno-format  # (as on Linux: %llx for uint64_t)
     $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
-target_link_libraries(main PRIVATE SDL3 shaderc_shared adrenotools coop_opus android log dl m)
+target_link_libraries(main PRIVATE SDL3 shaderc_shared adrenotools coop_opus reshadefx android log dl m)
 # (runtime/hle.h, ipc.h, main.c: tables in named sections found through __start_ / __stop_ symbols)
 target_link_options(main PRIVATE -Wl,-z,nostart-stop-gc)
