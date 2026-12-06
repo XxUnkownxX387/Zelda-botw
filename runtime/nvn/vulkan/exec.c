@@ -10169,7 +10169,7 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
 
 #ifdef __ANDROID__
     // ReShade FX integration (step C): apply Example.fx if LARECOMP_FX_GAME_TEST=1
-    static FxVkContext *fx_ctx = nullptr;
+    static FxVkContext *fx_ctx = NULL;
     static uint32_t fx_width = 0, fx_height = 0;
     static VkFormat fx_src_format = VK_FORMAT_UNDEFINED;
     const char *fx_enabled = getenv("LARECOMP_FX_GAME_TEST");
@@ -10177,7 +10177,7 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
         if (!fx_ctx || fx_width != b->width || fx_height != b->height || fx_src_format != b->format) {
             if (fx_ctx) {
                 fx_vk_cleanup(fx_ctx);
-                fx_ctx = nullptr;
+                fx_ctx = NULL;
             }
             fx_ctx = fx_vk_init(b->format, b->width, b->height);
             if (fx_ctx) {
@@ -10197,7 +10197,7 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
         }
     } else if (fx_ctx) {
         fx_vk_cleanup(fx_ctx);
-        fx_ctx = nullptr;
+        fx_ctx = NULL;
         fx_width = fx_height = 0;
         fx_src_format = VK_FORMAT_UNDEFINED;
     }
