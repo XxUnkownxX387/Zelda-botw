@@ -1168,7 +1168,6 @@ static void tab_display(void) {
     }
 #endif
     opt_end();
-    opt_end();
 }
 
 static void tab_audio(void) {
