@@ -992,7 +992,7 @@ static void tab_display(void) {
             }
         }
     }
-#endif
+
 
 #ifdef __ANDROID__
         // Export native crash report
@@ -1031,7 +1031,7 @@ static void tab_display(void) {
                                                                     jobject fileObj = env->NewObject(fileClass, fileInit, pathStr);
                                                                     if (fileObj) {
                                                                         jobject uri = env->CallStaticObjectMethod(fileProviderClass, getUriForFile, activity,
-                                                                                                                  env->NewStringUTF(authority), fileObj);
+                                                                                                              env->NewStringUTF(authority), fileObj);
                                                                         if (!env->ExceptionCheck() && uri) {
                                                                             jclass intentClass = env->FindClass("android/content/Intent");
                                                                             if (intentClass) {
@@ -1370,6 +1370,7 @@ static void tab_display(void) {
         if (opt_button("Clear native crash report", "Removes the recovered native crash report from the UI", "Clear"))
             fx_diag_clear_native_crash_report();
     }
+#endif
 #endif
     opt_end();
 }
