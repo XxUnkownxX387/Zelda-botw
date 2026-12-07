@@ -151,7 +151,6 @@ void fx_diag_init(void) {
 
     // Start new session marker (only if filesystem works)
     if (fs_ok) {
-        char session_msg[1024];
         time_t now = time(nullptr);
         struct tm tm;
         localtime_r(&now, &tm);
