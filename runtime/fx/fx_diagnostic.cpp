@@ -45,19 +45,27 @@ static const char *get_diag_dir(void) {
     return path;
 }
 
-static void ensure_dir(void) {
+static bool ensure_dir_safe(void) {
     const char *dir = get_diag_dir();
-    mkdir(dir, 0700);
+    if (mkdir(dir, 0700) != 0) {
+        if (errno != EEXIST) {
+            LOG("[fx-diag] mkdir failed: %s\n", strerror(errno));
+            return false;
+        }
+    }
+    return true;
 }
 
-static void open_log_file(void) {
-    if (g_diag_file) return;
-    ensure_dir();
+static bool open_log_file_safe(void) {
+    if (g_diag_file) return true;
+    if (!ensure_dir_safe()) return false;
     snprintf(g_diag_path, sizeof g_diag_path, "%s/fx_diagnostic.log", get_diag_dir());
     g_diag_file = fopen(g_diag_path, "a");
     if (!g_diag_file) {
         LOG("[fx-diag] failed to open log file: %s\n", g_diag_path);
+        return false;
     }
+    return true;
 }
 
 static void write_to_file(const char *msg) {
@@ -92,12 +100,12 @@ static void timestamp(char *buf, size_t sz) {
 
 void fx_diag_init(void) {
     if (g_diag_init) return;
+
+    // Set init flag FIRST to prevent re-entry
     g_diag_init = true;
 
-    ensure_dir();
-    open_log_file();
-
-    // Check for crash report from previous run
+    // Check for crash report from previous run (before any filesystem operations that might fail)
+    bool had_crash_report = false;
     char crash_path[512];
     snprintf(crash_path, sizeof crash_path, "%s/fx_crash.txt", get_diag_dir());
     FILE *f = fopen(crash_path, "r");
@@ -105,40 +113,67 @@ void fx_diag_init(void) {
         if (fgets(g_crash_operation, sizeof g_crash_operation, f)) {
             g_crash_operation[strcspn(g_crash_operation, "\n")] = 0;
             g_has_crash_report = true;
-            char msg[512];
-            snprintf(msg, sizeof msg,
-                     "[fx-diag] RECOVERED CRASH REPORT from previous run:\n"
-                     "  Last operation: %s\n"
-                     "  If this was a SIGSEGV in the Mali driver, check the logs.\n",
-                     g_crash_operation);
-            write_to_file(msg);
+            had_crash_report = true;
         }
         fclose(f);
-        remove(crash_path);  // consume the crash report
+        // Don't remove crash report yet - only remove after successful init
     }
 
-    // Start new session marker
-    char msg[1024];
-    time_t now = time(nullptr);
-    struct tm tm;
-    localtime_r(&now, &tm);
-    char date_buf[64];
-    strftime(date_buf, sizeof date_buf, "%Y-%m-%d %H:%M:%S", &tm);
+    // Try to initialize filesystem (non-fatal)
+    bool fs_ok = true;
+    if (!ensure_dir_safe()) {
+        fs_ok = false;
+    }
+    if (!open_log_file_safe()) {
+        fs_ok = false;
+    }
 
-    snprintf(msg, sizeof msg,
-             "\n========== FX Diagnostic Session Start ==========\n"
-             "Date: %s\n"
-             "App: BOTWRecompAndroid\n"
-             "===================================================\n",
-             date_buf);
-    write_to_file(msg);
+    // If filesystem failed, disable further file operations but keep logging to buffer
+    if (!fs_ok) {
+        g_diag_file = nullptr;
+    }
 
-    // Log hardware info
-    fx_diag_log_hw_info();
+    // Handle crash report from previous run
+    if (had_crash_report && fs_ok) {
+        char msg[512];
+        snprintf(msg, sizeof msg,
+                 "[fx-diag] RECOVERED CRASH REPORT from previous run:\n"
+                 "  Last operation: %s\n"
+                 "  If this was a SIGSEGV in the Mali driver, check the logs.\n",
+                 g_crash_operation);
+        write_to_file(msg);
+        // Only remove crash report after successful logging
+        remove(crash_path);
+    } else if (had_crash_report && !fs_ok) {
+        // Keep crash report for next time if filesystem failed
+        // Don't remove it
+    }
+
+    // Start new session marker (only if filesystem works)
+    if (fs_ok) {
+        char msg[1024];
+        time_t now = time(nullptr);
+        struct tm tm;
+        localtime_r(&now, &tm);
+        char date_buf[64];
+        strftime(date_buf, sizeof date_buf, "%Y-%m-%d %H:%M:%S", &tm);
+
+        char msg[1024];
+        snprintf(msg, sizeof msg,
+                 "\n========== FX Diagnostic Session Start ==========\n"
+                 "Date: %s\n"
+                 "App: BOTWRecompAndroid\n"
+                 "===================================================\n",
+                 date_buf);
+        write_to_file(msg);
+    }
+
+    // Log hardware info will be called later from fx_vk_init_internal
 }
 
 void fx_diag_log(const char *fmt, ...) {
-    if (!g_diag_init) fx_diag_init();
+    // Don't auto-init here - init must be called explicitly from fx_vk_init_internal
+    // This prevents recursive init and ensures init happens at the right time
 
     va_list ap;
     va_start(ap, fmt);
@@ -153,7 +188,7 @@ void fx_diag_log(const char *fmt, ...) {
     }
     va_end(ap);
 
-    // Write to circular buffer
+    // Write to circular buffer (always works)
     size_t len = strlen(msg);
     if (g_diag_pos + len >= sizeof g_diag_buffer) {
         g_diag_pos = 0;  // wrap
@@ -161,7 +196,7 @@ void fx_diag_log(const char *fmt, ...) {
     memcpy(g_diag_buffer + g_diag_pos, msg, len);
     g_diag_pos += len;
 
-    // Write to file
+    // Write to file if available
     write_to_file(msg);
     rotate_if_needed();
 }
@@ -177,8 +212,8 @@ void fx_diag_mark_operation(const char *operation) {
     strncpy(g_crash_operation, operation, sizeof g_crash_operation - 1);
     g_crash_operation[sizeof g_crash_operation - 1] = 0;
 
-    // Immediately persist for crash recovery
-    ensure_dir();
+    // Immediately persist for crash recovery (non-fatal)
+    ensure_dir_safe();
     char crash_path[512];
     snprintf(crash_path, sizeof crash_path, "%s/fx_crash.txt", get_diag_dir());
     FILE *f = fopen(crash_path, "w");

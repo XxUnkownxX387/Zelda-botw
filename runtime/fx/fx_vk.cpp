@@ -782,6 +782,19 @@ FxVkContext *fx_vk_init(VkFormat src_format, uint32_t width, uint32_t height) {
         return nullptr;
     }
 
+    // RECOVERY MODE: If a crash was detected at startup, disable FX automatically
+    // This prevents crash loops on startup
+    if (fx_diag_has_crash_report()) {
+        LOG("[fx-vk] RECOVERY MODE: Crash detected at startup (%s), disabling FX automatically\n",
+            fx_diag_get_crash_report());
+        // Disable the setting to prevent future crash loops
+        g_settings.fx_game_test = false;
+        settings_save();
+        fx_diag_log("RECOVERY MODE: FX disabled due to previous crash");
+        fx_diag_clear_crash_report();
+        return nullptr;
+    }
+
     FxVkContextImpl *ctx = new FxVkContextImpl();
     if (!fx_vk_init_internal(ctx, src_format, width, height)) {
         delete ctx;
