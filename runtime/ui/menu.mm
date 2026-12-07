@@ -36,7 +36,7 @@ extern "C" bool vk_low_ram_auto(long *total_mb); // (what Automatic picks on thi
 #endif
 
 extern "C" {
-#include "../../fx/fx_diagnostic.h"
+#include "fx/fx_diagnostic.h"
 #include "../hle.h"
 #include "../settings.h"
 #include "menu.h"
@@ -908,12 +908,12 @@ static void tab_display(void) {
             snprintf(path_display, sizeof path_display, "Log: (not available)");
         }
 
-        if (opt_info("Log file", path_display, "FX engine diagnostic log location")) {}
+        opt_info("Log file", path_display, "FX engine diagnostic log location");
 
         if (has_crash && crash_op) {
             char crash_info[256];
             snprintf(crash_info, sizeof crash_info, "Last crash: %s", crash_op);
-            if (opt_info("Recovered crash", crash_info, "Operation in progress when the app last crashed")) {}
+            opt_info("Recovered crash", crash_info, "Operation in progress when the app last crashed");
             if (opt_button("Clear crash report", "Removes the recovered crash report from the UI", "Clear"))
                 fx_diag_clear_crash_report();
         }
