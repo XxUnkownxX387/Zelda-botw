@@ -82,5 +82,15 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="A running game kept in memory while the player is in another app" />
         </service>
+        <!-- FileProvider for sharing FX diagnostic logs -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fxlogprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/fxlog_paths" />
+        </provider>
     </application>
 </manifest>
