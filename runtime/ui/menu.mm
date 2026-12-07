@@ -992,7 +992,6 @@ static void tab_display(void) {
             }
         }
     }
-#endif
 
 #ifdef __ANDROID__
         // Export native crash report
@@ -1007,7 +1006,7 @@ static void tab_display(void) {
         }
         if (opt_button("Clear native crash report", "Removes the recovered native crash report from the UI", "Clear"))
             fx_diag_clear_native_crash_report();
-    }
+        }
 #endif
 
 #ifdef __ANDROID__
@@ -1067,12 +1066,13 @@ static void tab_display(void) {
                             "Complete diagnostic package from BOTWRecompAndroid. Contains diagnostic log and native crash report (if available).") != 0) {
                         fx_diag_log("ERROR: Failed to export diagnostic package");
                     }
-                }
             }
         }
         if (opt_button("Clear native crash report", "Removes the recovered native crash report from the UI", "Clear"))
             fx_diag_clear_native_crash_report();
-    }
+        }
+#endif
+
 #endif
     opt_end();
 }
