@@ -32,8 +32,6 @@ extern "C" bool vk_low_ram_auto(long *total_mb); // (what Automatic picks on thi
 #endif
 
 #ifdef __ANDROID__
-#include <android/content/Intent.h>
-#include <android/content/Context.h>
 #include <jni.h>
 #endif
 
