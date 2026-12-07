@@ -40,6 +40,18 @@ const char *fx_diag_get_crash_report(void);
 // Clear the crash report after it's been read
 void fx_diag_clear_crash_report(void);
 
+// Get the path of the native crash report file (for sharing)
+const char *fx_diag_get_native_crash_path(void);
+
+// Check if there's a native crash report from previous run
+bool fx_diag_has_native_crash_report(void);
+
+// Get the native crash report content
+const char *fx_diag_get_native_crash_report(void);
+
+// Clear the native crash report after it's been read
+void fx_diag_clear_native_crash_report(void);
+
 #ifdef __cplusplus
 }
 #endif
