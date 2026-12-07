@@ -9,7 +9,7 @@
 
 #include "../rt.h"
 #include "../paths.h"
-#include "../../platform.h"
+#include "../platform.h"
 
 #include <stdarg.h>
 #include <stdio.h>
