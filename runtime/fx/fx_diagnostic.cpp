@@ -84,7 +84,7 @@ static void rotate_if_needed(void) {
             char old_path[512];
             snprintf(old_path, sizeof old_path, "%s/fx_diagnostic.log.old", get_diag_dir());
             rename(g_diag_path, old_path);
-            open_log_file();
+            open_log_file_safe();
         }
     }
 }
@@ -135,13 +135,13 @@ void fx_diag_init(void) {
 
     // Handle crash report from previous run
     if (had_crash_report && fs_ok) {
-        char msg[512];
-        snprintf(msg, sizeof msg,
+        char crash_msg[512];
+        snprintf(crash_msg, sizeof crash_msg,
                  "[fx-diag] RECOVERED CRASH REPORT from previous run:\n"
                  "  Last operation: %s\n"
                  "  If this was a SIGSEGV in the Mali driver, check the logs.\n",
                  g_crash_operation);
-        write_to_file(msg);
+        write_to_file(crash_msg);
         // Only remove crash report after successful logging
         remove(crash_path);
     } else if (had_crash_report && !fs_ok) {
@@ -151,21 +151,21 @@ void fx_diag_init(void) {
 
     // Start new session marker (only if filesystem works)
     if (fs_ok) {
-        char msg[1024];
+        char session_msg[1024];
         time_t now = time(nullptr);
         struct tm tm;
         localtime_r(&now, &tm);
         char date_buf[64];
         strftime(date_buf, sizeof date_buf, "%Y-%m-%d %H:%M:%S", &tm);
 
-        char msg[1024];
-        snprintf(msg, sizeof msg,
+        char session_msg[1024];
+        snprintf(session_msg, sizeof session_msg,
                  "\n========== FX Diagnostic Session Start ==========\n"
                  "Date: %s\n"
                  "App: BOTWRecompAndroid\n"
                  "===================================================\n",
                  date_buf);
-        write_to_file(msg);
+        write_to_file(session_msg);
     }
 
     // Log hardware info will be called later from fx_vk_init_internal
@@ -231,7 +231,7 @@ void fx_diag_flush(void) {
 
 const char *fx_diag_get_log_path(void) {
     if (!g_diag_path[0]) {
-        ensure_dir();
+        ensure_dir_safe();
         snprintf(g_diag_path, sizeof g_diag_path, "%s/fx_diagnostic.log", get_diag_dir());
     }
     return g_diag_path;
