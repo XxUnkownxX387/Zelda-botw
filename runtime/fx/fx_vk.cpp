@@ -452,23 +452,28 @@ bool fx_vk_init_internal(FxVkContextImpl *ctx, VkFormat src_format, uint32_t wid
     smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     smi.codeSize = ctx->pass->vs_spirv.size() * sizeof(uint32_t);
     smi.pCode = ctx->pass->vs_spirv.data();
+    LOG("[fx-vk] vkCreateShaderModule(VS)...\n");
     FX_VK_CHECK("vkCreateShaderModule(VS)", vkCreateShaderModule(g_vk.dev, &smi, NULL, &ctx->vs));
     smi.codeSize = ctx->pass->ps_spirv.size() * sizeof(uint32_t);
     smi.pCode = ctx->pass->ps_spirv.data();
+    LOG("[fx-vk] vkCreateShaderModule(PS)...\n");
     FX_VK_CHECK("vkCreateShaderModule(PS)", vkCreateShaderModule(g_vk.dev, &smi, NULL, &ctx->ps));
     LOG("[fx-vk] shader modules created in %.3f ms: VS %zu bytes, PS %zu bytes\n", now_ms() - t,
         ctx->pass->vs_spirv.size() * sizeof(uint32_t), ctx->pass->ps_spirv.size() * sizeof(uint32_t));
 
-    // Uniform buffer
+    // Uniform buffer - use explicit host-visible memory like the game's upload buffers
+    // VMA_MEMORY_USAGE_AUTO can trigger Mali driver issues with sync2; prefer host-visible memory type
     {
         const VkDeviceSize ubo_size = 16;  // >= 4-byte block; offset 0 stays aligned
         VkBufferCreateInfo bi = {};
         bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bi.size = ubo_size;
-        bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+        bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        
+        LOG("[fx-vk] vmaCreateBuffer(UBO) with AUTO_PREFER_HOST...\n");
         VmaAllocationCreateInfo ai = {};
-        ai.usage = VMA_MEMORY_USAGE_AUTO;
+        ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
         ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
         VmaAllocationInfo info = {};
         FX_VK_CHECK("vmaCreateBuffer(UBO)", vmaCreateBuffer(g_vk.vma, &bi, &ai, &ctx->ubo, &ctx->ubo_alloc, &info));
@@ -477,10 +482,12 @@ bool fx_vk_init_internal(FxVkContextImpl *ctx, VkFormat src_format, uint32_t wid
             LOG("[fx-vk] UBO allocation is not mapped\n");
             return false;
         }
+        LOG("[fx-vk] UBO created and mapped at %p\n", ctx->ubo_ptr);
     }
 
     // Sampler: nearest, clamp to edge (exact texel fetch)
     {
+        LOG("[fx-vk] vkCreateSampler...\n");
         VkSamplerCreateInfo si = {};
         si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
         si.magFilter = VK_FILTER_NEAREST;
@@ -492,10 +499,12 @@ bool fx_vk_init_internal(FxVkContextImpl *ctx, VkFormat src_format, uint32_t wid
         si.minLod = 0.0f;
         si.maxLod = 0.0f;
         FX_VK_CHECK("vkCreateSampler", vkCreateSampler(g_vk.dev, &si, NULL, &ctx->sampler));
+        LOG("[fx-vk] sampler created\n");
     }
 
     // Descriptor sets: set 0 = UBO, set 1 = combined image sampler (source)
     {
+        LOG("[fx-vk] vkCreateDescriptorSetLayout(set 0)...\n");
         VkDescriptorSetLayoutBinding b0 = {};
         b0.binding = 0;
         b0.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -507,12 +516,14 @@ bool fx_vk_init_internal(FxVkContextImpl *ctx, VkFormat src_format, uint32_t wid
         l0.pBindings = &b0;
         FX_VK_CHECK("vkCreateDescriptorSetLayout(set 0)", vkCreateDescriptorSetLayout(g_vk.dev, &l0, NULL, &ctx->set_layout[0]));
 
+        LOG("[fx-vk] vkCreateDescriptorSetLayout(set 1)...\n");
         VkDescriptorSetLayoutBinding b1 = b0;
         b1.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         VkDescriptorSetLayoutCreateInfo l1 = l0;
         l1.pBindings = &b1;
         FX_VK_CHECK("vkCreateDescriptorSetLayout(set 1)", vkCreateDescriptorSetLayout(g_vk.dev, &l1, NULL, &ctx->set_layout[1]));
 
+        LOG("[fx-vk] vkCreateDescriptorPool...\n");
         VkDescriptorPoolSize sizes[2] = {};
         sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         sizes[0].descriptorCount = 1;
@@ -525,6 +536,7 @@ bool fx_vk_init_internal(FxVkContextImpl *ctx, VkFormat src_format, uint32_t wid
         pci.pPoolSizes = sizes;
         FX_VK_CHECK("vkCreateDescriptorPool", vkCreateDescriptorPool(g_vk.dev, &pci, NULL, &ctx->desc_pool));
 
+        LOG("[fx-vk] vkAllocateDescriptorSets...\n");
         VkDescriptorSetAllocateInfo ai = {};
         ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         ai.descriptorPool = ctx->desc_pool;
@@ -561,6 +573,7 @@ bool fx_vk_init_internal(FxVkContextImpl *ctx, VkFormat src_format, uint32_t wid
 
     // Pipeline layout
     {
+        LOG("[fx-vk] vkCreatePipelineLayout...\n");
         VkPipelineLayoutCreateInfo ci = {};
         ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         ci.setLayoutCount = 2;
@@ -574,12 +587,14 @@ bool fx_vk_init_internal(FxVkContextImpl *ctx, VkFormat src_format, uint32_t wid
 
     // Command pool, buffer, fence, query pool
     {
+        LOG("[fx-vk] vkCreateCommandPool...\n");
         VkCommandPoolCreateInfo ci = {};
         ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         ci.queueFamilyIndex = g_vk.qfam;
         FX_VK_CHECK("vkCreateCommandPool", vkCreateCommandPool(g_vk.dev, &ci, NULL, &ctx->cmd_pool));
 
+        LOG("[fx-vk] vkAllocateCommandBuffers...\n");
         VkCommandBufferAllocateInfo ai = {};
         ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         ai.commandPool = ctx->cmd_pool;
@@ -587,11 +602,13 @@ bool fx_vk_init_internal(FxVkContextImpl *ctx, VkFormat src_format, uint32_t wid
         ai.commandBufferCount = 1;
         FX_VK_CHECK("vkAllocateCommandBuffers", vkAllocateCommandBuffers(g_vk.dev, &ai, &ctx->cmd));
 
+        LOG("[fx-vk] vkCreateFence...\n");
         VkFenceCreateInfo fi = {};
         fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         FX_VK_CHECK("vkCreateFence", vkCreateFence(g_vk.dev, &fi, NULL, &ctx->fence));
 
         if (ctx->timestamps) {
+            LOG("[fx-vk] vkCreateQueryPool...\n");
             VkQueryPoolCreateInfo qi = {};
             qi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
             qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -602,6 +619,7 @@ bool fx_vk_init_internal(FxVkContextImpl *ctx, VkFormat src_format, uint32_t wid
 
     // Graphics pipeline
     {
+        LOG("[fx-vk] vkCreateGraphicsPipelines...\n");
         VkPipelineShaderStageCreateInfo stages[2] = {};
         stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
