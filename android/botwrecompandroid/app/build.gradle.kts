@@ -192,5 +192,5 @@ tasks.matching { it.name.startsWith("configureCMake") || it.name.startsWith("bui
 
 dependencies {
     implementation("org.bouncycastle:bctls-jdk18on:1.87")
-    implementation("androidx.core:core:1.13.1")
+    implementation("androidx.core:core:1.12.0")
 }
