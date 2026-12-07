@@ -1000,10 +1000,10 @@ static void tab_display(void) {
                 }
             }
         }
-        if (opt_button("Clear native crash report", "Removes the recovered native crash report from the UI", "Clear"))
-            fx_diag_clear_native_crash_report();
     }
+#endif
 
+#ifdef __ANDROID__
         // Export complete diagnostic package (logs + crash report)
         if (fx_diag_get_log_path()[0] || fx_diag_has_native_crash_report()) {
             if (opt_button("Export diagnostic package", "Share a combined package with diagnostic log and crash report (if any)", "Share")) {
