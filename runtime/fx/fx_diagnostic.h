@@ -52,6 +52,10 @@ const char *fx_diag_get_native_crash_report(void);
 // Clear the native crash report after it's been read
 void fx_diag_clear_native_crash_report(void);
 
+// Share a file via Android share sheet
+// Returns 0 on success, -1 on failure
+int fx_diag_share_file(const char *file_path, const char *subject, const char *body);
+
 #ifdef __cplusplus
 }
 #endif

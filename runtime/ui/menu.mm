@@ -992,165 +992,16 @@ static void tab_display(void) {
             }
         }
     }
-
+#endif
 
 #ifdef __ANDROID__
         // Export native crash report
         if (fx_diag_has_native_crash_report()) {
             if (opt_button("Export crash report (share)", "Share the native crash report with backtrace (if available)", "Share")) {
-                const char *path = fx_diag_get_native_crash_path();
-                if (path && path[0]) {
-                    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
-                    if (env) {
-                        if (env->PushLocalFrame(16) == 0) {
-                            jobject activity = (jobject)SDL_GetAndroidActivity();
-                            if (activity) {
-                                jclass contextClass = env->FindClass("android/content/Context");
-                                if (contextClass) {
-                                    jmethodID getPackageName = env->GetMethodID(contextClass, "getPackageName", "()Ljava/lang/String;");
-                                    if (getPackageName) {
-                                        jstring packageName = (jstring)env->CallObjectMethod(activity, getPackageName);
-                                        if (packageName) {
-                                            const char *pkg = env->GetStringUTFChars(packageName, nullptr);
-                                            if (pkg) {
-                                                char authority[256];
-                                                snprintf(authority, sizeof authority, "%s.fxlogprovider", pkg);
-                                                env->ReleaseStringUTFChars(packageName, pkg);
-
-                                                jclass fileProviderClass = env->FindClass("androidx/core/content/FileProvider");
-                                                if (fileProviderClass) {
-                                                    jmethodID getUriForFile = env->GetStaticMethodID(fileProviderClass, "getUriForFile",
-                                                        "(Landroid/content/Context;Ljava/lang/String;Ljava/io/File;)Landroid/net/Uri;");
-                                                    if (getUriForFile) {
-                                                        jclass fileClass = env->FindClass("java/io/File");
-                                                        if (fileClass) {
-                                                            jmethodID fileInit = env->GetMethodID(fileClass, "<init>", "(Ljava/lang/String;)V");
-                                                            if (fileInit) {
-                                                                jstring pathStr = env->NewStringUTF(fx_diag_get_native_crash_path());
-                                                                if (pathStr) {
-                                                                    jobject fileObj = env->NewObject(fileClass, fileInit, pathStr);
-                                                                    if (fileObj) {
-                                                                        jobject uri = env->CallStaticObjectMethod(fileProviderClass, getUriForFile, activity,
-                                                                                                              env->NewStringUTF(authority), fileObj);
-                                                                        if (!env->ExceptionCheck() && uri) {
-                                                                            jclass intentClass = env->FindClass("android/content/Intent");
-                                                                            if (intentClass) {
-                                                                                jmethodID intentInit = env->GetMethodID(intentClass, "<init>", "(Ljava/lang/String;)V");
-                                                                                if (intentInit) {
-                                                                                    jstring actionSend = env->NewStringUTF("android.intent.action.SEND");
-                                                                                    jobject intent = env->NewObject(intentClass, intentInit, actionSend);
-                                                                                    if (intent) {
-                                                                                        jmethodID putExtra = env->GetMethodID(intentClass, "putExtra",
-                                                                                            "(Ljava/lang/String;Ljava/lang/Object;)Landroid/content/Intent;");
-                                                                                        if (putExtra) {
-                                                                                            jstring extraStream = env->NewStringUTF("android.intent.extra.STREAM");
-                                                                                            env->CallObjectMethod(intent, putExtra, extraStream, uri);
-                                                                                            if (!env->ExceptionCheck()) {
-                                                                                                jstring mimeType = env->NewStringUTF("text/plain");
-                                                                                                jmethodID setType = env->GetMethodID(intentClass, "setType", "(Ljava/lang/String;)V");
-                                                                                                if (setType) {
-                                                                                                    env->CallObjectMethod(intent, setType, mimeType);
-                                                                                                    if (!env->ExceptionCheck()) {
-                                                                                                        jstring extraSubject = env->NewStringUTF("android.intent.extra.SUBJECT");
-                                                                                                        jstring subject = env->NewStringUTF("BOTWRecompAndroid Native Crash Report");
-                                                                                                        env->CallObjectMethod(intent, putExtra, extraSubject, subject);
-                                                                                                        if (!env->ExceptionCheck()) {
-                                                                                                            jstring extraText = env->NewStringUTF("android.intent.extra.TEXT");
-                                                                                                            jstring body = env->NewStringUTF("Native crash report from BOTWRecompAndroid. See attached file for signal info, fault address, thread info, and backtrace (if available).");
-                                                                                                            env->CallObjectMethod(intent, putExtra, extraText, body);
-                                                                                                            if (!env->ExceptionCheck()) {
-                                                                                                                jmethodID addFlags = env->GetMethodID(intentClass, "addFlags", "(I)Landroid/content/Intent;");
-                                                                                                                if (addFlags) {
-                                                                                                                    env->CallObjectMethod(intent, addFlags, 0x00000001 | 0x00000002);
-                                                                                                                    if (!env->ExceptionCheck()) {
-                                                                                                                        jclass chooserClass = env->FindClass("android/content/Intent");
-                                                                                                                        if (chooserClass) {
-                                                                                                                            jmethodID createChooser = env->GetStaticMethodID(chooserClass, "createChooser",
-                                                                                                                                "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;");
-                                                                                                                            if (createChooser) {
-                                                                                                                                jstring chooserTitle = env->NewStringUTF("Share Native Crash Report");
-                                                                                                                                jobject chooser = env->CallStaticObjectMethod(chooserClass, createChooser, intent, chooserTitle);
-                                                                                                                                if (chooser && !env->ExceptionCheck()) {
-                                                                                                                                    jclass activityClass = env->FindClass("android/app/Activity");
-                                                                                                                                    if (activityClass) {
-                                                                                                                                        jmethodID startActivity = env->GetMethodID(activityClass, "startActivity", "(Landroid/content/Intent;)V");
-                                                                                                                                        if (startActivity) {
-                                                                                                                                            env->CallVoidMethod(activity, startActivity, chooser);
-                                                                                                                                            if (!env->ExceptionCheck()) {
-                                                                                                                                                fx_diag_log("User exported native crash report via share sheet");
-                                                                                                                                            } else {
-                                                                                                                                                fx_diag_log("ERROR: startActivity threw exception (crash report)");
-                                                                                                                                            }
-                                                                                                                                        }
-                                                                                                                                    }
-                                                                                                                                }
-                                                                                                                            } else {
-                                                                                                                                fx_diag_log("ERROR: createChooser failed (crash report)");
-                                                                                                                            }
-                                                                                                                        } else {
-                                                                                                                            fx_diag_log("ERROR: addFlags failed (crash report)");
-                                                                                                                        }
-                                                                                                                    } else {
-                                                                                                                        fx_diag_log("ERROR: putExtra(TEXT) failed (crash report)");
-                                                                                                                    }
-                                                                                                                } else {
-                                                                                                                    fx_diag_log("ERROR: setType failed (crash report)");
-                                                                                                                }
-                                                                                                            } else {
-                                                                                                                fx_diag_log("ERROR: putExtra(SUBJECT) failed (crash report)");
-                                                                                                            }
-                                                                                                        } else {
-                                                                                                            fx_diag_log("ERROR: putExtra(STREAM) failed (crash report)");
-                                                                                                        }
-                                                                                                    } else {
-                                                                                                        fx_diag_log("ERROR: intent creation failed (crash report)");
-                                                                                                    }
-                                                                                                } else {
-                                                                                                    fx_diag_log("ERROR: Intent class not found (crash report)");
-                                                                                                }
-                                                                                            } else {
-                                                                                                fx_diag_log("ERROR: URI creation failed (crash report)");
-                                                                                            }
-                                                                                    } else {
-                                                                                        fx_diag_log("ERROR: file object creation failed (crash report)");
-                                                                                    }
-                                                                                } else {
-                                                                                    fx_diag_log("ERROR: file init method not found (crash report)");
-                                                                                }
-                                                                            } else {
-                                                                                fx_diag_log("ERROR: file class not found (crash report)");
-                                                                            }
-                                                                        } else {
-                                                                            fx_diag_log("ERROR: getUriForFile method not found (crash report)");
-                                                                        }
-                                                                    } else {
-                                                                        fx_diag_log("ERROR: FileProvider class not found (crash report)");
-                                                                    }
-                                                                } else {
-                                                                    fx_diag_log("ERROR: package name string failed (crash report)");
-                                                                }
-                                                            } else {
-                                                                fx_diag_log("ERROR: getPackageName method not found (crash report)");
-                                                            }
-                                                        } else {
-                                                            fx_diag_log("ERROR: Context class not found (crash report)");
-                                                        }
-                                                    } else {
-                                                        fx_diag_log("ERROR: activity is null (crash report)");
-                                                    }
-                                                    env->PopLocalFrame(nullptr);
-                                                } else {
-                                                    fx_diag_log("ERROR: PushLocalFrame failed (crash report)");
-                                                }
-                                            } else {
-                                                fx_diag_log("ERROR: JNIEnv is null (crash report)");
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if (fx_diag_share_file(fx_diag_get_native_crash_path(),
+                        "BOTWRecompAndroid Native Crash Report",
+                        "Native crash report from BOTWRecompAndroid. See attached file for signal info, fault address, thread info, and backtrace (if available).") != 0) {
+                    fx_diag_log("ERROR: Failed to export crash report");
                 }
             }
         }
@@ -1211,158 +1062,10 @@ static void tab_display(void) {
                     fprintf(out, "\n=== END OF PACKAGE ===\n");
                     fclose(out);
 
-                    // Now share the combined file
-                    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
-                    if (env) {
-                        if (env->PushLocalFrame(16) == 0) {
-                            jobject activity = (jobject)SDL_GetAndroidActivity();
-                            if (activity) {
-                                jclass contextClass = env->FindClass("android/content/Context");
-                                if (contextClass) {
-                                    jmethodID getPackageName = env->GetMethodID(contextClass, "getPackageName", "()Ljava/lang/String;");
-                                    if (getPackageName) {
-                                        jstring packageName = (jstring)env->CallObjectMethod(activity, getPackageName);
-                                        if (packageName) {
-                                            const char *pkg = env->GetStringUTFChars(packageName, nullptr);
-                                            if (pkg) {
-                                                char authority[256];
-                                                snprintf(authority, sizeof authority, "%s.fxlogprovider", pkg);
-                                                env->ReleaseStringUTFChars(packageName, pkg);
-
-                                                jclass fileProviderClass = env->FindClass("androidx/core/content/FileProvider");
-                                                if (fileProviderClass) {
-                                                    jmethodID getUriForFile = env->GetStaticMethodID(fileProviderClass, "getUriForFile",
-                                                        "(Landroid/content/Context;Ljava/lang/String;Ljava/io/File;)Landroid/net/Uri;");
-                                                    if (getUriForFile) {
-                                                        jclass fileClass = env->FindClass("java/io/File");
-                                                        if (fileClass) {
-                                                            jmethodID fileInit = env->GetMethodID(fileClass, "<init>", "(Ljava/lang/String;)V");
-                                                            if (fileInit) {
-                                                                jstring pathStr = env->NewStringUTF(combined_path);
-                                                                if (pathStr) {
-                                                                    jobject fileObj = env->NewObject(fileClass, fileInit, pathStr);
-                                                                    if (fileObj) {
-                                                                        jobject uri = env->CallStaticObjectMethod(fileProviderClass, getUriForFile, activity,
-                                                                                                                  env->NewStringUTF(authority), fileObj);
-                                                                        if (!env->ExceptionCheck() && uri) {
-                                                                            jclass intentClass = env->FindClass("android/content/Intent");
-                                                                            if (intentClass) {
-                                                                                jmethodID intentInit = env->GetMethodID(intentClass, "<init>", "(Ljava/lang/String;)V");
-                                                                                if (intentInit) {
-                                                                                    jstring actionSend = env->NewStringUTF("android.intent.action.SEND");
-                                                                                    jobject intent = env->NewObject(intentClass, intentInit, actionSend);
-                                                                                    if (intent) {
-                                                                                        jmethodID putExtra = env->GetMethodID(intentClass, "putExtra",
-                                                                                            "(Ljava/lang/String;Ljava/lang/Object;)Landroid/content/Intent;");
-                                                                                        if (putExtra) {
-                                                                                            jstring extraStream = env->NewStringUTF("android.intent.extra.STREAM");
-                                                                                            env->CallObjectMethod(intent, putExtra, extraStream, uri);
-                                                                                            if (!env->ExceptionCheck()) {
-                                                                                                jstring mimeType = env->NewStringUTF("text/plain");
-                                                                                                jmethodID setType = env->GetMethodID(intentClass, "setType", "(Ljava/lang/String;)V");
-                                                                                                if (setType) {
-                                                                                                    env->CallObjectMethod(intent, setType, mimeType);
-                                                                                                    if (!env->ExceptionCheck()) {
-                                                                                                        jstring extraSubject = env->NewStringUTF("android.intent.extra.SUBJECT");
-                                                                                                        jstring subject = env->NewStringUTF("BOTWRecompAndroid Diagnostic Package");
-                                                                                                        env->CallObjectMethod(intent, putExtra, extraSubject, subject);
-                                                                                                        if (!env->ExceptionCheck()) {
-                                                                                                            jstring extraText = env->NewStringUTF("android.intent.extra.TEXT");
-                                                                                                            jstring body = env->NewStringUTF("Complete diagnostic package from BOTWRecompAndroid. Contains diagnostic log and native crash report (if available).");
-                                                                                                            env->CallObjectMethod(intent, putExtra, extraText, body);
-                                                                                                            if (!env->ExceptionCheck()) {
-                                                                                                                jmethodID addFlags = env->GetMethodID(intentClass, "addFlags", "(I)Landroid/content/Intent;");
-                                                                                                                if (addFlags) {
-                                                                                                                    env->CallObjectMethod(intent, addFlags, 0x00000001 | 0x00000002);
-                                                                                                                    if (!env->ExceptionCheck()) {
-                                                                                                                        jclass chooserClass = env->FindClass("android/content/Intent");
-                                                                                                                        if (chooserClass) {
-                                                                                                                            jmethodID createChooser = env->GetStaticMethodID(chooserClass, "createChooser",
-                                                                                                                                "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;");
-                                                                                                                            if (createChooser) {
-                                                                                                                                jstring chooserTitle = env->NewStringUTF("Share Diagnostic Package");
-                                                                                                                                jobject chooser = env->CallStaticObjectMethod(chooserClass, createChooser, intent, chooserTitle);
-                                                                                                                                if (chooser && !env->ExceptionCheck()) {
-                                                                                                                                    jclass activityClass = env->FindClass("android/app/Activity");
-                                                                                                                                    if (activityClass) {
-                                                                                                                                        jmethodID startActivity = env->GetMethodID(activityClass, "startActivity", "(Landroid/content/Intent;)V");
-                                                                                                                                        if (startActivity) {
-                                                                                                                                            env->CallVoidMethod(activity, startActivity, chooser);
-                                                                                                                                            if (!env->ExceptionCheck()) {
-                                                                                                                                                fx_diag_log("User exported diagnostic package via share sheet");
-                                                                                                                                            } else {
-                                                                                                                                                fx_diag_log("ERROR: startActivity threw exception (package)");
-                                                                                                                                            }
-                                                                                                                                        }
-                                                                                                                                    }
-                                                                                                                                }
-                                                                                                                            } else {
-                                                                                                                                fx_diag_log("ERROR: createChooser failed (package)");
-                                                                                                                            }
-                                                                                                                        } else {
-                                                                                                                            fx_diag_log("ERROR: addFlags failed (package)");
-                                                                                                                        }
-                                                                                                                    } else {
-                                                                                                                        fx_diag_log("ERROR: putExtra(TEXT) failed (package)");
-                                                                                                                    }
-                                                                                                                } else {
-                                                                                                                    fx_diag_log("ERROR: setType failed (package)");
-                                                                                                                }
-                                                                                                            } else {
-                                                                                                                fx_diag_log("ERROR: putExtra(SUBJECT) failed (package)");
-                                                                                                            }
-                                                                                                        } else {
-                                                                                                            fx_diag_log("ERROR: putExtra(STREAM) failed (package)");
-                                                                                                        }
-                                                                                                    } else {
-                                                                                                        fx_diag_log("ERROR: intent creation failed (package)");
-                                                                                                    }
-                                                                                                } else {
-                                                                                                    fx_diag_log("ERROR: Intent class not found (package)");
-                                                                                                }
-                                                                                            } else {
-                                                                                                fx_diag_log("ERROR: URI creation failed (package)");
-                                                                                            }
-                                                                                        } else {
-                                                                                            fx_diag_log("ERROR: file object creation failed (package)");
-                                                                                        }
-                                                                                    } else {
-                                                                                        fx_diag_log("ERROR: file init method not found (package)");
-                                                                                    }
-                                                                                } else {
-                                                                                    fx_diag_log("ERROR: file class not found (package)");
-                                                                                }
-                                                                            } else {
-                                                                                fx_diag_log("ERROR: getUriForFile method not found (package)");
-                                                                            }
-                                                                        } else {
-                                                                            fx_diag_log("ERROR: FileProvider class not found (package)");
-                                                                        }
-                                                                    } else {
-                                                                        fx_diag_log("ERROR: package name string failed (package)");
-                                                                    }
-                                                                } else {
-                                                                    fx_diag_log("ERROR: getPackageName method not found (package)");
-                                                                }
-                                                            } else {
-                                                                fx_diag_log("ERROR: Context class not found (package)");
-                                                            }
-                                                        } else {
-                                                            fx_diag_log("ERROR: activity is null (package)");
-                                                        }
-                                                        env->PopLocalFrame(nullptr);
-                                                    } else {
-                                                        fx_diag_log("ERROR: PushLocalFrame failed (package)");
-                                                    }
-                                                } else {
-                                                    fx_diag_log("ERROR: JNIEnv is null (package)");
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    if (fx_diag_share_file(combined_path,
+                            "BOTWRecompAndroid Diagnostic Package",
+                            "Complete diagnostic package from BOTWRecompAndroid. Contains diagnostic log and native crash report (if available).") != 0) {
+                        fx_diag_log("ERROR: Failed to export diagnostic package");
                     }
                 }
             }
@@ -1370,7 +1073,6 @@ static void tab_display(void) {
         if (opt_button("Clear native crash report", "Removes the recovered native crash report from the UI", "Clear"))
             fx_diag_clear_native_crash_report();
     }
-#endif
 #endif
     opt_end();
 }

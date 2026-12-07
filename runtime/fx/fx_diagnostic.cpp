@@ -387,6 +387,247 @@ void fx_diag_clear_native_crash_report(void) {
     remove(path);
 }
 
+// Helper function to share a file via Android share sheet
+// Returns 0 on success, -1 on failure
+int fx_diag_share_file(const char *file_path, const char *subject, const char *body) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    if (!env) {
+        fx_diag_log("ERROR: JNIEnv is null");
+        return -1;
+    }
+
+    if (env->PushLocalFrame(16) != 0) {
+        fx_diag_log("ERROR: PushLocalFrame failed");
+        return -1;
+    }
+
+    jobject activity = (jobject)SDL_GetAndroidActivity();
+    if (!activity) {
+        fx_diag_log("ERROR: activity is null");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jclass contextClass = env->FindClass("android/content/Context");
+    if (!contextClass) {
+        fx_diag_log("ERROR: Context class not found");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jmethodID getPackageName = env->GetMethodID(contextClass, "getPackageName", "()Ljava/lang/String;");
+    if (!getPackageName) {
+        fx_diag_log("ERROR: getPackageName method not found");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jobject activityObj = (jobject)SDL_GetAndroidActivity();
+    jstring packageName = (jstring)env->CallObjectMethod(activityObj, getPackageName);
+    if (!packageName) {
+        fx_diag_log("ERROR: getPackageName returned null");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    const char *pkg = env->GetStringUTFChars(packageName, nullptr);
+    if (!pkg) {
+        fx_diag_log("ERROR: package name string failed");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    char authority[256];
+    snprintf(authority, sizeof authority, "%s.fxlogprovider", pkg);
+    env->ReleaseStringUTFChars(packageName, pkg);
+
+    jclass fileProviderClass = env->FindClass("androidx/core/content/FileProvider");
+    if (!fileProviderClass) {
+        fx_diag_log("ERROR: FileProvider class not found");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jmethodID getUriForFile = env->GetStaticMethodID(fileProviderClass, "getUriForFile",
+        "(Landroid/content/Context;Ljava/lang/String;Ljava/io/File;)Landroid/net/Uri;");
+    if (!getUriForFile) {
+        fx_diag_log("ERROR: getUriForFile method not found");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jclass fileClass = env->FindClass("java/io/File");
+    if (!fileClass) {
+        fx_diag_log("ERROR: file class not found");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jmethodID fileInit = env->GetMethodID(fileClass, "<init>", "(Ljava/lang/String;)V");
+    if (!fileInit) {
+        fx_diag_log("ERROR: file init method not found");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jstring pathStr = env->NewStringUTF(file_path);
+    if (!pathStr) {
+        fx_diag_log("ERROR: path string creation failed");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jobject fileObj = env->NewObject(fileClass, fileInit, pathStr);
+    if (!fileObj) {
+        fx_diag_log("ERROR: file object creation failed");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jobject activityObj = (jobject)SDL_GetAndroidActivity();
+    jobject uri = env->CallStaticObjectMethod(fileProviderClass, getUriForFile, activityObj,
+                                              env->NewStringUTF(authority), fileObj);
+    if (env->ExceptionCheck() || !uri) {
+        fx_diag_log("ERROR: URI creation failed");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jclass intentClass = env->FindClass("android/content/Intent");
+    if (!intentClass) {
+        fx_diag_log("ERROR: Intent class not found");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jmethodID intentInit = env->GetMethodID(intentClass, "<init>", "(Ljava/lang/String;)V");
+    if (!intentInit) {
+        fx_diag_log("ERROR: Intent init method not found");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jstring actionSend = env->NewStringUTF("android.intent.action.SEND");
+    jobject intent = env->NewObject(intentClass, intentInit, actionSend);
+    if (!intent) {
+        fx_diag_log("ERROR: intent creation failed");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jmethodID putExtra = env->GetMethodID(intentClass, "putExtra",
+        "(Ljava/lang/String;Ljava/lang/Object;)Landroid/content/Intent;");
+    if (!putExtra) {
+        fx_diag_log("ERROR: putExtra method not found");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jstring extraStream = env->NewStringUTF("android.intent.extra.STREAM");
+    env->CallObjectMethod(intent, putExtra, extraStream, uri);
+    if (env->ExceptionCheck()) {
+        fx_diag_log("ERROR: putExtra(STREAM) failed");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jstring mimeType = env->NewStringUTF("text/plain");
+    jmethodID setType = env->GetMethodID(intentClass, "setType", "(Ljava/lang/String;)V");
+    if (!setType) {
+        fx_diag_log("ERROR: setType method not found");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    env->CallObjectMethod(intent, setType, mimeType);
+    if (env->ExceptionCheck()) {
+        fx_diag_log("ERROR: setType failed");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jstring extraSubject = env->NewStringUTF("android.intent.extra.SUBJECT");
+    jstring subjectStr = env->NewStringUTF(subject);
+    env->CallObjectMethod(intent, putExtra, extraSubject, subjectStr);
+    if (env->ExceptionCheck()) {
+        fx_diag_log("ERROR: putExtra(SUBJECT) failed");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jstring extraText = env->NewStringUTF("android.intent.extra.TEXT");
+    jstring bodyStr = env->NewStringUTF(body);
+    env->CallObjectMethod(intent, putExtra, extraText, bodyStr);
+    if (env->ExceptionCheck()) {
+        fx_diag_log("ERROR: putExtra(TEXT) failed");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jmethodID addFlags = env->GetMethodID(intentClass, "addFlags", "(I)Landroid/content/Intent;");
+    if (!addFlags) {
+        fx_diag_log("ERROR: addFlags method not found");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    env->CallObjectMethod(intent, addFlags, 0x00000001 | 0x00000002); // FLAG_GRANT_READ_URI_PERMISSION | FLAG_GRANT_WRITE_URI_PERMISSION
+    if (env->ExceptionCheck()) {
+        fx_diag_log("ERROR: addFlags failed");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jclass chooserClass = env->FindClass("android/content/Intent");
+    if (!chooserClass) {
+        fx_diag_log("ERROR: chooser class not found");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jmethodID createChooser = env->GetStaticMethodID(chooserClass, "createChooser",
+        "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;");
+    if (!createChooser) {
+        fx_diag_log("ERROR: createChooser method not found");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jstring chooserTitle = env->NewStringUTF("Share");
+    jobject chooser = env->CallStaticObjectMethod(chooserClass, createChooser, intent, nullptr);
+    if (!chooser) {
+        fx_diag_log("ERROR: createChooser failed");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jclass activityClass = env->FindClass("android/app/Activity");
+    if (!activityClass) {
+        fx_diag_log("ERROR: Activity class not found");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jmethodID startActivity = env->GetMethodID(activityClass, "startActivity", "(Landroid/content/Intent;)V");
+    if (!startActivity) {
+        fx_diag_log("ERROR: startActivity method not found");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    jobject activityObj = (jobject)SDL_GetAndroidActivity();
+    env->CallVoidMethod(activityObj, startActivity, activityObj);
+    if (env->ExceptionCheck()) {
+        fx_diag_log("ERROR: startActivity threw exception");
+        env->PopLocalFrame(nullptr);
+        return -1;
+    }
+
+    fx_diag_log("User exported file via share sheet");
+    env->PopLocalFrame(nullptr);
+    return 0;
+}
+
 #else  // !__ANDROID__
 
 #include "fx_diagnostic.h"
@@ -404,5 +645,6 @@ const char *fx_diag_get_native_crash_path(void) { return nullptr; }
 bool fx_diag_has_native_crash_report(void) { return false; }
 const char *fx_diag_get_native_crash_report(void) { return nullptr; }
 void fx_diag_clear_native_crash_report(void) {}
+int fx_diag_share_file(const char *file_path, const char *subject, const char *body) { return -1; }
 
 #endif  // __ANDROID__
