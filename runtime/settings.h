@@ -141,6 +141,9 @@ extern Settings g_settings;
 
 // The frame rate mode in effect (hle/framepace.c): g_settings.fps_mode, or 1 (30 fps) while the thermal cap holds a
 // 60 or 40 / 45 fps mode down. What the pacer, the swap interval and the resolution go by; the menus show the setting.
+#ifdef __cplusplus
+extern "C" {
+#endif
 int fps_mode_now(void);
 void framepace_thermal_sample(int thermal, float headroom);  // (once a second, from the activity: platform/android.c)
 void settings_load(void);
@@ -159,3 +162,7 @@ const char *settings_language_name(void);
 // (tests). Elsewhere "en".
 const char *settings_menu_language(void);
 bool settings_host_portuguese(void);  // (settings_menu_language is "pt")
+
+#ifdef __cplusplus
+}
+#endif
