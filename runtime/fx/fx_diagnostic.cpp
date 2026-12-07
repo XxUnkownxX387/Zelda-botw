@@ -10,6 +10,7 @@
 #include "../rt.h"
 #include "../paths.h"
 #include "../platform.h"
+#include <SDL3/SDL.h>
 
 #include <stdarg.h>
 #include <stdio.h>
