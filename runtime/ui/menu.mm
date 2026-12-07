@@ -987,12 +987,12 @@ static void tab_display(void) {
                     jmethodID startActivity = env->GetMethodID(activityClass, "startActivity", "(Landroid/content/Intent;)V");
                     env->CallVoidMethod(activity, startActivity, chooser);
 
-                    fx_diag_log("User exported diagnostic log via share sheet");
+                                        fx_diag_log("User exported diagnostic log via share sheet");
                 }
             }
         }
     }
-
+#endif
 
 #ifdef __ANDROID__
         // Export native crash report
@@ -1072,7 +1072,6 @@ static void tab_display(void) {
         if (opt_button("Clear native crash report", "Removes the recovered native crash report from the UI", "Clear"))
             fx_diag_clear_native_crash_report();
     }
-#endif
 #endif
     opt_end();
 }
