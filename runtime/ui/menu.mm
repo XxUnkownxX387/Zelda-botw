@@ -1068,11 +1068,11 @@ static void tab_display(void) {
                     }
             }
         }
+        }
         if (opt_button("Clear native crash report", "Removes the recovered native crash report from the UI", "Clear"))
             fx_diag_clear_native_crash_report();
         }
-#endif
-
+    }
 #endif
     opt_end();
 }
