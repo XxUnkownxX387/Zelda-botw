@@ -994,105 +994,6 @@ static void tab_display(void) {
     }
 
 
-#ifdef __ANDROID__
-        // FX Diagnostic section
-        opt_section("Diagnostic");
-        {
-            const char *log_path = fx_diag_get_log_path();
-            bool has_crash = fx_diag_has_crash_report();
-            const char *crash_op = fx_diag_get_crash_report();
-
-            char path_display[512];
-            if (log_path && log_path[0]) {
-                const char *fname = strrchr(log_path, '/');
-                snprintf(path_display, sizeof path_display, "Log: %s", fname ? fname + 1 : log_path);
-            } else {
-                snprintf(path_display, sizeof path_display, "Log: (not available)");
-            }
-
-            opt_info("Log file", path_display, "FX engine diagnostic log location");
-
-            if (has_crash && crash_op) {
-                char crash_info[256];
-                snprintf(crash_info, sizeof crash_info, "Last crash: %s", crash_op);
-                opt_info("Recovered crash", crash_info, "Operation in progress when the app last crashed");
-                if (opt_button("Clear crash report", "Removes the recovered crash report from the UI", "Clear"))
-                    fx_diag_clear_crash_report();
-            }
-
-            if (opt_button("Flush logs now", "Writes any buffered log entries to the file immediately", "Flush"))
-                fx_diag_flush();
-
-            if (opt_button("Export logs (share)", "Share the diagnostic log file via Android share sheet (email, chat, etc.)", "Share")) {
-                const char *path = fx_diag_get_log_path();
-                if (path && path[0]) {
-                    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
-                    if (env) {
-                        jclass contextClass = env->FindClass("android/content/Context");
-                        jmethodID getPackageName = env->GetMethodID(contextClass, "getPackageName", "()Ljava/lang/String;");
-                        jobject activity = (jobject)SDL_GetAndroidActivity();
-                        jstring packageName = (jstring)env->CallObjectMethod(activity, getPackageName);
-                        const char *pkg = env->GetStringUTFChars(packageName, nullptr);
-
-                        char authority[256];
-                        snprintf(authority, sizeof authority, "%s.fxlogprovider", pkg);
-                        env->ReleaseStringUTFChars(packageName, pkg);
-
-                        jclass fileProviderClass = env->FindClass("androidx/core/content/FileProvider");
-                        jmethodID getUriForFile = env->GetStaticMethodID(fileProviderClass, "getUriForFile",
-                            "(Landroid/content/Context;Ljava/lang/String;Ljava/io/File;)Landroid/net/Uri;");
-
-                        jclass fileClass = env->FindClass("java/io/File");
-                        jmethodID fileInit = env->GetMethodID(fileClass, "<init>", "(Ljava/lang/String;)V");
-                        jstring pathStr = env->NewStringUTF(fx_diag_get_log_path());
-                        jobject fileObj = env->NewObject(fileClass, fileInit, pathStr);
-
-                        jobject uri = env->CallStaticObjectMethod(fileProviderClass, getUriForFile, activity,
-                                                                  env->NewStringUTF(authority), fileObj);
-
-                        jclass intentClass = env->FindClass("android/content/Intent");
-                        jmethodID intentInit = env->GetMethodID(intentClass, "<init>", "(Ljava/lang/String;)V");
-                        jstring actionSend = env->NewStringUTF("android.intent.action.SEND");
-                        jobject intent = env->NewObject(intentClass, intentInit, actionSend);
-
-                        jmethodID putExtra = env->GetMethodID(intentClass, "putExtra",
-                            "(Ljava/lang/String;Ljava/lang/Object;)Landroid/content/Intent;");
-                        jstring extraStream = env->NewStringUTF("android.intent.extra.STREAM");
-                        env->CallObjectMethod(intent, putExtra, extraStream, uri);
-
-                        jstring mimeType = env->NewStringUTF("text/plain");
-                        jmethodID setType = env->GetMethodID(intentClass, "setType", "(Ljava/lang/String;)V");
-                        env->CallObjectMethod(intent, setType, mimeType);
-
-                        jstring extraSubject = env->NewStringUTF("android.intent.extra.SUBJECT");
-                        jstring subject = env->NewStringUTF("BOTWRecompAndroid FX Diagnostic Log");
-                        env->CallObjectMethod(intent, putExtra, extraSubject, subject);
-
-                        jstring extraText = env->NewStringUTF("android.intent.extra.TEXT");
-                        jstring body = env->NewStringUTF("FX diagnostic log from BOTWRecompAndroid. "
-                            "See attached file for shader compilation, Vulkan resource creation, "
-                            "and crash recovery details.");
-                        env->CallObjectMethod(intent, putExtra, extraText, body);
-
-                        jmethodID addFlags = env->GetMethodID(intentClass, "addFlags", "(I)Landroid/content/Intent;");
-                        env->CallObjectMethod(intent, addFlags, 0x00000001 | 0x00000002);
-
-                        jclass chooserClass = env->FindClass("android/content/Intent");
-                        jmethodID createChooser = env->GetStaticMethodID(chooserClass, "createChooser",
-                            "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;");
-                        jstring chooserTitle = env->NewStringUTF("Share FX Diagnostic Log");
-                        jobject chooser = env->CallStaticObjectMethod(chooserClass, createChooser, intent, chooserTitle);
-
-                        jclass activityClass = env->FindClass("android/app/Activity");
-                        jmethodID startActivity = env->GetMethodID(activityClass, "startActivity", "(Landroid/content/Intent;)V");
-                        env->CallVoidMethod(activity, startActivity, chooser);
-
-                        fx_diag_log("User exported diagnostic log via share sheet");
-                    }
-                }
-            }
-        }
-
         // Export native crash report
         if (fx_diag_has_native_crash_report()) {
             if (opt_button("Export crash report (share)", "Share the native crash report with backtrace (if available)", "Share")) {
@@ -1114,6 +1015,7 @@ static void tab_display(void) {
                 bool has_log = log_path && log_path[0];
                 bool has_crash = fx_diag_has_native_crash_report();
 
+                // Create a combined file
                 char combined_path[512];
                 const char *data = SDL_GetAndroidInternalStoragePath();
                 if (data) {
