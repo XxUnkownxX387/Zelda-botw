@@ -543,7 +543,9 @@ bool fx_vk_init_internal(FxVkContextImpl *ctx, VkFormat src_format, uint32_t wid
         ai.descriptorSetCount = 2;
         ai.pSetLayouts = ctx->set_layout;
         FX_VK_CHECK("vkAllocateDescriptorSets", vkAllocateDescriptorSets(g_vk.dev, &ai, ctx->desc_set));
+        LOG("[fx-vk] vkAllocateDescriptorSets done: set[0]=%p set[1]=%p\n", (void*)ctx->desc_set[0], (void*)ctx->desc_set[1]);
 
+        LOG("[fx-vk] vkUpdateDescriptorSets (UBO + sampler)...\n");
         VkDescriptorBufferInfo dbi = {};
         dbi.buffer = ctx->ubo;
         dbi.offset = 0;
@@ -567,18 +569,20 @@ bool fx_vk_init_internal(FxVkContextImpl *ctx, VkFormat src_format, uint32_t wid
         w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         w[1].pImageInfo = &dii;
         vkUpdateDescriptorSets(g_vk.dev, 2, w, 0, NULL);
+        LOG("[fx-vk] vkUpdateDescriptorSets done\n");
         LOG("[fx-vk] descriptor sets: set 0 binding 0 = UBO (%u bytes), set 1 binding 0 = combined image sampler\n",
             ctx->amount_uniform->size);
     }
 
     // Pipeline layout
     {
-        LOG("[fx-vk] vkCreatePipelineLayout...\n");
+        LOG("[fx-vk] vkCreatePipelineLayout (set_layout[0]=%p set_layout[1]=%p)...\n", (void*)ctx->set_layout[0], (void*)ctx->set_layout[1]);
         VkPipelineLayoutCreateInfo ci = {};
         ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         ci.setLayoutCount = 2;
         ci.pSetLayouts = ctx->set_layout;
         FX_VK_CHECK("vkCreatePipelineLayout", vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &ctx->pipe_layout));
+        LOG("[fx-vk] vkCreatePipelineLayout done: pipe_layout=%p\n", (void*)ctx->pipe_layout);
     }
 
     // Destination image (created on first execute with actual size)
@@ -703,9 +707,14 @@ bool fx_vk_init_internal(FxVkContextImpl *ctx, VkFormat src_format, uint32_t wid
             pi.renderPass = rp;
         }
 
+        LOG("[fx-vk] vkCreateGraphicsPipelines (dyn_render=%d)...\n", g_vk.dyn_render ? 1 : 0);
+        if (!g_vk.dyn_render) {
+            LOG("[fx-vk] vk_rp_compat...\n");
+        }
         t = now_ms();
         FX_VK_CHECK("vkCreateGraphicsPipelines",
                     vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &ctx->pipeline));
+        LOG("[fx-vk] vkCreateGraphicsPipelines done: pipeline=%p\n", (void*)ctx->pipeline);
         LOG("[fx-vk] pipeline created in %.3f ms (VS '%s', PS '%s')\n", now_ms() - t, ctx->pass->vs_entry_point.c_str(),
             ctx->pass->ps_entry_point.c_str());
     }
