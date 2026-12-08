@@ -1626,7 +1626,11 @@ static bool jobs_all_idle(void) {
 }
 
 static _Atomic uint64_t stat_meta_hits, stat_meta_misses;
+// LARECOMP_URGENT_CACHE_PROBE (Mission 9): an urgent pipeline probes the VkPipelineCache first. These count the
+// probes and what they led to (the warm-cache hits/misses stay in stat_warm_pipe_hits/misses, whose meaning they keep).
+static _Atomic uint64_t stat_urgent_builds;
 #ifdef __ANDROID__
+static _Atomic uint64_t stat_urgent_probes, stat_urgent_probe_hits, stat_urgent_probe_misses;
 static VkWarmInlineBudget warm_budget = {.frame = ~0ull};
 static uint64_t warm_budget_fps_frame = ~0ull;
 static bool warm_budget_env_checked, warm_budget_env_override;
@@ -1969,6 +1973,18 @@ const char *renderer_stats(void) {
         LOG("\n");
     }
 #ifdef __ANDROID__
+    {   // (Mission 9) urgent pipeline cache probes: cumulative, printed when they change
+        uint64_t up = atomic_load_explicit(&stat_urgent_probes, memory_order_relaxed);
+        uint64_t uh = atomic_load_explicit(&stat_urgent_probe_hits, memory_order_relaxed);
+        uint64_t um = atomic_load_explicit(&stat_urgent_probe_misses, memory_order_relaxed);
+        uint64_t ub = atomic_load_explicit(&stat_urgent_builds, memory_order_relaxed);
+        static uint64_t lp, lh, lm, lb;
+        if (up != lp || uh != lh || um != lm || ub != lb) {
+            lp = up, lh = uh, lm = um, lb = ub;
+            LOG("[vk] urgent-pipeline: %llu probes, %llu hits, %llu misses, %llu urgent builds\n",
+                (unsigned long long)up, (unsigned long long)uh, (unsigned long long)um, (unsigned long long)ub);
+        }
+    }
     if (mali_tile_stats) {
         LOG("[mali-tiles] frame=%llu mrt_passes=%u mrt_color_loads=%u timed_splits=%u mrt_splits=%u deferred_checks=%u\n",
             (unsigned long long)vk_frame_counter(),
@@ -4540,6 +4556,25 @@ static void build_pipeline_urgent(Pipe *pp) {
 #endif
 }
 
+#ifdef __ANDROID__
+// LARECOMP_URGENT_CACHE_PROBE (default 1): before an urgent pipeline's blocking build, ask the VkPipelineCache
+// whether it already has it (build_pipeline_ex(pp, true) with VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+// which has long been the non-urgent warm path). A hit builds nothing on the driver and releases the render thread;
+// a miss leaves pp untouched and the historic urgent build runs unchanged. =0: the old path, no probe.
+// The value is read once (the variable is set before the game starts); "0" disables, any other value enables.
+static bool urgent_cache_probe_on(void) {
+    static _Atomic int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_URGENT_CACHE_PROBE");
+        v = e && *e ? atoi(e) != 0 : 1;  // (absent or empty: on; "0": off - the value, not the variable's presence)
+        LOG("[vk] urgent pipeline cache probe: %s (LARECOMP_URGENT_CACHE_PROBE)\n", v ? "on" : "off");
+        atomic_store_explicit(&on, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+#endif
+
 static void schedule_pipeline_build(Pipe *pp, bool keep) {
     if (sync_shaders()) {
 #ifdef __ANDROID__
@@ -4554,6 +4589,34 @@ static void schedule_pipeline_build(Pipe *pp, bool keep) {
         return;
     }
     if (keep && urgent_shaders_on()) {
+#ifdef __ANDROID__
+        // Probe the pipeline cache before the blocking build (LARECOMP_URGENT_CACHE_PROBE, default 1). The
+        // conditions mirror the non-urgent warm path below; pp->state==0 is the state in which a pipeline still
+        // needs building. On a hit build_pipeline_ex() has set pp->pipe, counted it and signalled state=1; on a
+        // miss it returns before any of that, so the historic urgent build below sees exactly the old state.
+        if (urgent_cache_probe_on() && g_vk.pipe_cache_ctrl && g_vk.pcache && !g_vk.exec_stats &&
+            !g_inline_steal && atomic_load_explicit(&pp->state, memory_order_acquire) == 0) {
+            atomic_fetch_add_explicit(&stat_urgent_probes, 1, memory_order_relaxed);
+            WdMark wm = vk_wd_enter(WD_R_BUILD_WAIT, pp->k.prog ? pp->k.prog->code[1] : 0);
+            uint64_t t0 = plat_now_ns();
+            bool hit = build_pipeline_ex(pp, true);
+            uint64_t dt = plat_now_ns() - t0;
+            account_build_wait(dt);
+            vk_wd_leave(wm);
+            if (hit) {
+                atomic_fetch_add_explicit(&stat_warm_pipe_hits, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&stat_urgent_probe_hits, 1, memory_order_relaxed);
+                return;
+            }
+            if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) {  // (as the warm path: no state left at 0)
+                signal_build_done(&pp->state, 2);
+                return;
+            }
+            atomic_fetch_add_explicit(&stat_warm_pipe_misses, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&stat_urgent_probe_misses, 1, memory_order_relaxed);
+        }
+#endif
+        atomic_fetch_add_explicit(&stat_urgent_builds, 1, memory_order_relaxed);
         build_pipeline_urgent(pp);
         return;
     }
